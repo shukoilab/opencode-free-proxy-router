@@ -430,6 +430,28 @@ describe("relay", () => {
     expect(seen[0]).toBe('{"a":1}');
   });
 
+  it("notifies onLimit with the parsed retry-after on a proxy-path 429", async () => {
+    const seen: Array<number | null> = [];
+    const fetchFn: FetchFn = async () =>
+      new Response("{}", { status: 429, headers: { "retry-after": "3600" } });
+    const { res, rec } = mockRes();
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }), res, policy, fetchFn, (ms) =>
+      seen.push(ms)
+    );
+    expect(rec.status).toBe(429);
+    expect(seen).toEqual([3_600_000]);
+  });
+
+  it("does not notify onLimit on a successful proxied response", async () => {
+    const seen: Array<number | null> = [];
+    const fetchFn: FetchFn = async () => new Response("ok", { status: 200 });
+    const { res } = mockRes();
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }), res, policy, fetchFn, (ms) =>
+      seen.push(ms)
+    );
+    expect(seen).toEqual([]);
+  });
+
   it("returns 502 proxy_relay_exhausted when proxyFetch throws", async () => {
     const { res, rec } = mockRes();
     const fetchFn: FetchFn = async () => {

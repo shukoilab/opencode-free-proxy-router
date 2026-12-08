@@ -41,10 +41,11 @@ A pre-commit hook (installed via `bun install` → `prepare`) runs Biome on stag
 
 ```
 index.ts        re-export entry (package main)
-src/config.ts   config.json + env loading and validation
+src/config.ts   free-proxy-router.json + env loading and validation
+src/limit.ts    rate-limit lock (retry-after parsing, file-backed store)
 src/relay.ts    proxy fetch + retry, request/response relay, header handling
 src/bridge.ts   loopback HTTP server
-src/index.ts    plugin setup: start bridge, register the model.request hook
+src/index.ts    plugin setup: start bridge, register model.request + retry hooks
 test/e2e.mjs    deterministic tests (fake upstream + fake proxy)
 ```
 

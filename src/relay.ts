@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { isLimitResponse, parseRetryAfter } from "./limit.js";
 
 /** Carries a request's original upstream base URL to the loopback bridge. Private; stripped before forwarding. */
 export const TARGET_HEADER = "x-fpr-target";
@@ -38,6 +39,12 @@ export interface ProxyPolicy {
   backoffMs: number;
   maxBackoffMs: number;
 }
+
+/**
+ * @purpose Notified when the upstream answers with the free-tier limit, so the caller can (re)take the lock.
+ * @param retryAfterMs Parsed `retry-after` duration, or null when the header was absent/unparseable.
+ */
+export type LimitObserver = (retryAfterMs: number | null) => void;
 
 /**
  * @purpose Wait `ms`, resolving early (never rejecting) when the signal aborts.
@@ -196,7 +203,8 @@ export async function relay(
   req: IncomingMessage,
   res: ServerResponse,
   cfg: ProxyPolicy,
-  fetchFn: FetchFn = fetch
+  fetchFn: FetchFn = fetch,
+  onLimit?: LimitObserver
 ): Promise<void> {
   const abort = new AbortController();
   res.on("close", () => {
@@ -234,6 +242,11 @@ export async function relay(
       abort.signal,
       fetchFn
     );
+
+    // A 429 here means even a proxy exit IP is blocked: keep/extend the lock with the real reset time.
+    if (onLimit && isLimitResponse(upstream.status)) {
+      onLimit(parseRetryAfter(upstream.headers.get("retry-after"), Date.now()));
+    }
 
     res.writeHead(upstream.status, relayableResponseHeaders(upstream.headers));
 

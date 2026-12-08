@@ -6,7 +6,6 @@ dist/
 *.tsbuildinfo
 
 # Local config (may contain proxy credentials)
-config.json
 config.local.json
 
 # Logs

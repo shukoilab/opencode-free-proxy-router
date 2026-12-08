@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 /**
  * @purpose Plugin config, resolved once from the opencode config dir plus OPENCODE_FREE_* env overrides.
@@ -69,14 +68,11 @@ export function resolveConfigDir(c: ConfigEnv): string {
 }
 
 /**
- * @purpose Ordered config file candidates: user config dir first, then the plugin package dir (legacy).
- * @rationale The plugin-dir copy keeps back-compat for checkouts that already wrote config.json next to index.ts.
+ * @purpose The single config file to read: `free-proxy-router.json` in opencode's config dir.
+ * @rationale One canonical location per platform; no legacy fallbacks, so behavior is always predictable.
  */
 export function configFileCandidates(c: ConfigEnv): string[] {
-  return [
-    join(resolveConfigDir(c), CONFIG_NAME),
-    join(dirname(fileURLToPath(import.meta.url)), "..", "config.json"),
-  ];
+  return [join(resolveConfigDir(c), CONFIG_NAME)];
 }
 
 /**

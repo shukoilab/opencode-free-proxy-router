@@ -16,7 +16,7 @@ describe("startBridge", () => {
       res.writeHead(200, { "content-type": "text/plain" });
       res.end("pong");
     };
-    const { baseURL, close } = await startBridge(cfg, handler);
+    const { baseURL, close } = await startBridge(cfg, undefined, handler);
     expect(baseURL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
 
     const r = await fetch(`${baseURL}/anything`);
@@ -32,7 +32,7 @@ describe("startBridge", () => {
       seen.push({ method: req.method, url: req.url });
       res.end("ok");
     };
-    const { baseURL, close } = await startBridge(cfg, handler);
+    const { baseURL, close } = await startBridge(cfg, undefined, handler);
     await fetch(`${baseURL}/path?q=1`, { method: "GET" });
     expect(seen[0]).toEqual({ method: "GET", url: "/path?q=1" });
     close();
@@ -62,7 +62,7 @@ describe("startBridge", () => {
       return fake;
     }) as unknown as typeof http.default.createServer);
 
-    await expect(startBridge(cfg, async () => {})).rejects.toThrow("EADDRINUSE");
+    await expect(startBridge(cfg, undefined, async () => {})).rejects.toThrow("EADDRINUSE");
     spy.mockRestore();
   });
 
@@ -80,7 +80,7 @@ describe("startBridge", () => {
       return fake;
     }) as unknown as typeof http.default.createServer);
 
-    await expect(startBridge(cfg, async () => {})).rejects.toThrow(/port loopback/);
+    await expect(startBridge(cfg, undefined, async () => {})).rejects.toThrow(/port loopback/);
     spy.mockRestore();
   });
 });

@@ -1,5 +1,8 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 
 /**
@@ -98,20 +101,30 @@ process.env.OPENCODE_FREE_MAX_RETRIES = "3";
 process.env.OPENCODE_FREE_BACKOFF_MS = "1";
 process.env.OPENCODE_FREE_MAX_BACKOFF_MS = "50";
 
+const tmpXdg = mkdtempSync(join(tmpdir(), "fpr-e2e-"));
+process.env.XDG_CONFIG_HOME = tmpXdg;
+process.env.OPENCODE_FREE_HTTP_PROXY = `http://u:p@127.0.0.1:${proxy.address().port}`;
+process.env.OPENCODE_FREE_MAX_RETRIES = "3";
+process.env.OPENCODE_FREE_BACKOFF_MS = "1";
+process.env.OPENCODE_FREE_MAX_BACKOFF_MS = "50";
+
 const plugin = (await import(PLUGIN_PATH)).default;
-let hook = null;
+const hooks = {};
 const cleanup = await plugin.setup({
   session: {
     hook: async (name, cb, options) => {
-      hook = { name, cb, options };
+      hooks[name] = { cb, options };
       return { dispose: async () => {} };
     },
   },
 });
 
-assert("setup registers a session.hook", hook !== null);
-assert("hook is model.request", hook?.name === "model.request");
-assert("hook scoped to provider opencode", hook?.options?.providerID === "opencode");
+const route = hooks["model.request"];
+const retryHook = hooks.retry;
+
+assert("setup registers a model.request hook", route !== undefined);
+assert("setup registers a retry hook", retryHook !== undefined);
+assert("hooks scoped to provider opencode", route?.options?.providerID === "opencode");
 assert("setup returns a cleanup function", typeof cleanup === "function");
 
 // --- non-free stays direct ---
@@ -120,15 +133,42 @@ const paid = {
   headers: {},
   model: { id: "kimi-k3.1-pro" },
 };
-hook.cb(paid);
+route.cb(paid);
 assert("non-free model NOT proxied", paid.baseURL === `${upBase}/inference/openai/v1`);
 assert("non-free model no target header", paid.headers["x-fpr-target"] === undefined);
 
-// --- free is proxied ---
+// --- free WITHOUT a lock stays direct (no limit known yet) ---
+const direct = {
+  baseURL: `${upBase}/inference/openai/v1`,
+  headers: {},
+  model: { id: "iceman-free" },
+};
+route.cb(direct);
+assert(
+  "free model direct while unlocked",
+  direct.baseURL === `${upBase}/inference/openai/v1`,
+  direct.baseURL
+);
+assert("free model unlocked: no target header", direct.headers["x-fpr-target"] === undefined);
+
+// --- a direct 429 triggers the retry hook: it locks and forces a retry ---
+const retryCtx = {
+  attempt: 1,
+  error: { status: 429, response: { body: '{"error":"FreeUsageLimitError"}' } },
+};
+retryHook.cb(retryCtx);
+assert("retry hook forces retry", retryCtx.decision?.retry === true);
+assert("retry hook locks", existsSync(join(tmpXdg, "opencode", "free-proxy-router.lock")));
+
+// --- now that the lock is held, the SAME free model routes to the bridge ---
 const req = { baseURL: `${upBase}/inference/openai/v1`, headers: {}, model: { id: "iceman-free" } };
-hook.cb(req);
+route.cb(req);
 const bridge = req.baseURL;
-assert("free model -> loopback bridge", /^http:\/\/127\.0\.0\.1:\d+$/.test(bridge), bridge);
+assert(
+  "free model -> loopback bridge while locked",
+  /^http:\/\/127\.0\.0\.1:\d+$/.test(bridge),
+  bridge
+);
 assert(
   "free model records target",
   req.headers["x-fpr-target"] === `${upBase}/inference/openai/v1`
@@ -199,6 +239,7 @@ assert(
 );
 
 await cleanup();
+rmSync(tmpXdg, { recursive: true, force: true });
 proxy.close();
 upstream.close();
 

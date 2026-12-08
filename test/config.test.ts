@@ -73,10 +73,9 @@ describe("resolveConfigDir", () => {
 });
 
 describe("configFileCandidates", () => {
-  it("returns the user config file first, then the package config.json", () => {
+  it("returns only the canonical free-proxy-router.json in the config dir", () => {
     const c = configFileCandidates(env());
-    expect(c[0]).toBe("/home/u/.config/opencode/free-proxy-router.json");
-    expect(c[1].endsWith("/config.json")).toBe(true);
+    expect(c).toEqual(["/home/u/.config/opencode/free-proxy-router.json"]);
   });
 });
 
@@ -257,16 +256,5 @@ describe("loadConfig (from real candidate list)", () => {
     const cfg = loadConfig({ platform: "linux", env: { XDG_CONFIG_HOME: tmp }, home: tmp });
     expect(cfg.httpProxy).toBe("http://dir:1");
     expect(cfg.maxRetries).toBe(2);
-  });
-
-  it("the legacy package config.json is a lower-priority candidate than the user dir", () => {
-    // Candidate order is [userDir/free-proxy-router.json, <pkg>/config.json]; the user dir always wins.
-    const candidates = configFileCandidates({
-      platform: "linux",
-      env: { XDG_CONFIG_HOME: tmp },
-      home: tmp,
-    });
-    expect(candidates[0]).toBe(join(tmp, "opencode", "free-proxy-router.json"));
-    expect(candidates[1].endsWith("/config.json")).toBe(true);
   });
 });

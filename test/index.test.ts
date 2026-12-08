@@ -2,8 +2,24 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import plugin, { activate, type ModelRequest, makeHook } from "../src/index.js";
+import plugin, {
+  activate,
+  type ModelRequest,
+  makeHook,
+  makeLimitObserver,
+  makeRetryHook,
+  type PluginCtx,
+  type RetryContext,
+} from "../src/index.js";
+import { createLimitStore, DEFAULT_TTL_MS, type LimitStore } from "../src/limit.js";
 import { TARGET_HEADER } from "../src/relay.js";
+
+/** A memory-only store whose clock is pinned to `t`. */
+function storeAt(t: number, locked: boolean): LimitStore {
+  const s = createLimitStore("", () => t);
+  if (locked) s.lock(60_000, t);
+  return s;
+}
 
 function makeReq(over: Partial<ModelRequest> = {}): ModelRequest {
   return {
@@ -17,60 +33,150 @@ function makeReq(over: Partial<ModelRequest> = {}): ModelRequest {
 describe("makeHook", () => {
   it("is a no-op when no bridge URL is available", () => {
     const req = makeReq();
-    makeHook(() => null)(req);
+    makeHook(() => null, storeAt(0, true))(req);
     expect(req.baseURL).toBe("https://opencode.ai/inference/openai/v1");
     expect(req.headers[TARGET_HEADER]).toBeUndefined();
   });
 
   it("is a no-op when baseURL is missing", () => {
     const req = makeReq({ baseURL: undefined });
-    makeHook(() => "http://127.0.0.1:1")(req);
+    makeHook(() => "http://127.0.0.1:1", storeAt(0, true))(req);
     expect(req.baseURL).toBeUndefined();
   });
 
   it("is a no-op for a paid (non -free) model", () => {
     const req = makeReq({ model: { id: "kimi-k3.1-pro" } });
-    makeHook(() => "http://127.0.0.1:1")(req);
+    makeHook(() => "http://127.0.0.1:1", storeAt(0, true))(req);
     expect(req.baseURL).toBe("https://opencode.ai/inference/openai/v1");
     expect(req.headers[TARGET_HEADER]).toBeUndefined();
   });
 
   it("is a no-op when model is absent", () => {
     const req = makeReq({ model: undefined });
-    makeHook(() => "http://127.0.0.1:1")(req);
+    makeHook(() => "http://127.0.0.1:1", storeAt(0, true))(req);
     expect(req.baseURL).toBe("https://opencode.ai/inference/openai/v1");
   });
 
-  it("routes a -free model to the bridge and records the original target", () => {
+  it("goes DIRECT (no proxy) when no lock is held", () => {
+    const req = makeReq({ model: { id: "iceman-free" } });
+    makeHook(() => "http://127.0.0.1:9999", storeAt(0, false))(req);
+    expect(req.baseURL).toBe("https://opencode.ai/inference/openai/v1");
+    expect(req.headers[TARGET_HEADER]).toBeUndefined();
+  });
+
+  it("clears an expired lock and goes direct", () => {
+    const t = Date.now();
+    const store = createLimitStore("", () => t);
+    store.lock(1000, t - 5000); // expired long ago
+    const req = makeReq({ model: { id: "iceman-free" } });
+    makeHook(
+      () => "http://127.0.0.1:9999",
+      store,
+      () => t
+    )(req);
+    expect(req.baseURL).toBe("https://opencode.ai/inference/openai/v1");
+    expect(store.snapshot().resetAt).toBeNull();
+  });
+
+  it("routes to the bridge and records the original target WHILE locked", () => {
     const req = makeReq({ model: { id: "iceman-free" }, baseURL: "https://api.h/v1/" });
-    makeHook(() => "http://127.0.0.1:9999")(req);
+    makeHook(
+      () => "http://127.0.0.1:9999",
+      storeAt(0, true),
+      () => 0
+    )(req);
     expect(req.baseURL).toBe("http://127.0.0.1:9999");
     expect(req.headers[TARGET_HEADER]).toBe("https://api.h/v1");
   });
 });
 
+describe("makeRetryHook", () => {
+  const retryCtx = (over: Partial<RetryContext> = {}): RetryContext => ({
+    attempt: 1,
+    error: { status: 429 },
+    ...over,
+  });
+
+  it("ignores non-limit errors (leaves decision untouched)", () => {
+    const store = storeAt(0, false);
+    const ctx = retryCtx({ error: { status: 500 } });
+    makeRetryHook(store, () => 0)(ctx);
+    expect(store.snapshot().resetAt).toBeNull();
+    expect(ctx.decision).toBeUndefined();
+  });
+
+  it("handles a missing error status/body without throwing", () => {
+    const store = storeAt(0, false);
+    const ctx = retryCtx({ error: {} });
+    makeRetryHook(store, () => 0)(ctx);
+    expect(store.snapshot().resetAt).toBeNull();
+    expect(ctx.decision).toBeUndefined();
+  });
+
+  it("locks and forces a retry on a 429", () => {
+    const store = storeAt(1000, false);
+    const ctx = retryCtx();
+    makeRetryHook(store, () => 1000)(ctx);
+    expect(store.isLocked(1000)).toBe(true);
+    expect(ctx.decision).toEqual({ retry: true, delay: 0 });
+  });
+
+  it("detects the FreeUsageLimitError body even without a 429 status", () => {
+    const store = storeAt(1000, false);
+    const ctx = retryCtx({
+      error: { status: 402, response: { body: '{"error":"FreeUsageLimitError"}' } },
+    });
+    makeRetryHook(store, () => 1000)(ctx);
+    expect(store.isLocked(1000)).toBe(true);
+    expect(ctx.decision).toEqual({ retry: true, delay: 0 });
+  });
+
+  it("stops forcing a retry after the attempt budget (lets opencode surface it)", () => {
+    const store = storeAt(1000, false);
+    const ctx = retryCtx({ attempt: 99 });
+    makeRetryHook(store, () => 1000)(ctx);
+    expect(store.isLocked(1000)).toBe(true); // still locks
+    expect(ctx.decision).toBeUndefined(); // but no more forced retries
+  });
+});
+
 describe("activate", () => {
-  it("starts the bridge and registers a provider-scoped model.request hook", async () => {
-    let registered: { name: string; options: { providerID: string } } | null = null;
+  it("registers both model.request and retry hooks, then disposes both", async () => {
+    const registered: string[] = [];
     const dispose = vi.fn();
-    const ctx = {
+    const ctx: PluginCtx = {
       session: {
-        hook: async (name: string, _cb: unknown, options: { providerID: string }) => {
-          registered = { name, options };
+        hook: async (name) => {
+          registered.push(name);
           return { dispose };
         },
       },
-    } as never;
+    };
 
-    const cleanup = await activate(ctx, {
-      httpProxy: "http://p:1",
-      maxRetries: 1,
-      backoffMs: 0,
-      maxBackoffMs: 0,
-    });
-    expect(registered).toEqual({ name: "model.request", options: { providerID: "opencode" } });
+    const cleanup = await activate(
+      ctx,
+      { httpProxy: "http://p:1", maxRetries: 1, backoffMs: 0, maxBackoffMs: 0 },
+      storeAt(0, false)
+    );
+    expect(registered).toEqual(["model.request", "retry"]);
     await cleanup();
-    expect(dispose).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledTimes(2);
+  });
+
+  it("locks the store when a proxied request hits the limit (onLimit wiring)", async () => {
+    const t = 1000;
+    const store = createLimitStore("", () => t);
+    const observe = makeLimitObserver(store, () => t);
+    observe(3_600_000); // as relay would on a 429 with retry-after=3600
+    expect(store.isLocked(t)).toBe(true);
+    expect(store.snapshot().resetAt).toBe(t + 3_600_000);
+  });
+
+  it("falls back to the default TTL when retry-after is absent", () => {
+    const t = 1000;
+    const store = createLimitStore("", () => t);
+    makeLimitObserver(store, () => t)(null);
+    expect(store.snapshot().resetAt).toBe(t + DEFAULT_TTL_MS);
   });
 });
 
@@ -81,7 +187,7 @@ describe("default setup", () => {
   beforeEach(() => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     delete process.env.OPENCODE_FREE_HTTP_PROXY;
-    // Isolate config resolution + bootstrap from the real home directory and the repo's config.json.
+    // Isolate config resolution + bootstrap from the real home directory.
     tmpXdg = mkdtempSync(join(tmpdir(), "fpr-test-"));
     process.env.XDG_CONFIG_HOME = tmpXdg;
   });
@@ -117,7 +223,7 @@ describe("default setup", () => {
 
     const cleanup = await plugin.setup(ctx);
     await cleanup();
-    expect(dispose).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledTimes(2);
   });
 
   it("logs the bootstrap message when it creates the config file on first run", async () => {
