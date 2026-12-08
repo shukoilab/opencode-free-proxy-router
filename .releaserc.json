@@ -7,8 +7,7 @@
     [
       "@semantic-release/changelog",
       {
-        "changelogFile": "CHANGELOG.md",
-        "changelogTitle": "# Changelog\n\nAll notable changes to this project are documented here. This changelog is generated automatically by [semantic-release](https://github.com/semantic-release/semantic-release) from Conventional Commits."
+        "changelogFile": "CHANGELOG.md"
       }
     ],
     [
