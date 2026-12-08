@@ -1,3 +1,10 @@
+# [1.1.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.0.0...v1.1.0) (2026-12-08)
+
+
+### Features
+
+* use proxy only while rate-limited, via a persisted lock ([2041dcb](https://github.com/shukoilab/opencode-free-proxy-router/commit/2041dcb23ff3c15b425c6fa739725f10da18b1fe))
+
 # Changelog
 
 All notable changes to this project are documented here. This changelog is generated automatically by [semantic-release](https://github.com/semantic-release/semantic-release) from Conventional Commits — do not edit it by hand.
