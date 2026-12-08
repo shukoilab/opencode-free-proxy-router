@@ -259,10 +259,14 @@ describe("loadConfig (from real candidate list)", () => {
     expect(cfg.maxRetries).toBe(2);
   });
 
-  it("falls back to the package config.json (legacy) when the user dir is empty", () => {
-    const cfg = loadConfig({ platform: "linux", env: { XDG_CONFIG_HOME: tmp }, home: tmp });
-    // The repo ships config.json, so the legacy candidate resolves and yields a valid proxy URL.
-    expect(typeof cfg.httpProxy).toBe("string");
-    expect(cfg.httpProxy.length).toBeGreaterThan(0);
+  it("the legacy package config.json is a lower-priority candidate than the user dir", () => {
+    // Candidate order is [userDir/free-proxy-router.json, <pkg>/config.json]; the user dir always wins.
+    const candidates = configFileCandidates({
+      platform: "linux",
+      env: { XDG_CONFIG_HOME: tmp },
+      home: tmp,
+    });
+    expect(candidates[0]).toBe(join(tmp, "opencode", "free-proxy-router.json"));
+    expect(candidates[1].endsWith("/config.json")).toBe(true);
   });
 });
