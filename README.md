@@ -1,0 +1,138 @@
+# opencode-free-proxy-router
+
+[![CI](https://github.com/shukoilab/opencode-free-proxy-router/actions/workflows/ci.yml/badge.svg)](https://github.com/shukoilab/opencode-free-proxy-router/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/opencode-free-proxy-router.svg)](https://www.npmjs.com/package/opencode-free-proxy-router)
+[![npm downloads](https://img.shields.io/npm/dm/opencode-free-proxy-router.svg)](https://www.npmjs.com/package/opencode-free-proxy-router)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+[![Bun](https://img.shields.io/badge/runtime-Bun-%23000000?logo=bun&logoColor=white)](https://bun.sh)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.6-%233178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
+[![Biome](https://img.shields.io/badge/lint%20%26%20format-Biome-%2360A5FA?logo=biome&logoColor=white)](https://biomejs.dev)
+[![Vitest](https://img.shields.io/badge/tested%20with-Vitest-%23729B1A?logo=vitest&logoColor=white)](https://vitest.dev)
+[![coverage](https://img.shields.io/badge/coverage-100%25-brightgreen.svg)](#testing)
+
+An [OpenCode](https://opencode.ai) plugin that routes every free model — any model whose id ends in `-free` — through a rotating HTTP proxy, with automatic retry on a fresh exit IP. When the free tier rate-limits your IP, the next attempt leaves through a different IP, so free-model usage keeps working.
+
+Paid models are never touched: only `*-free` model traffic is intercepted.
+
+## Why
+
+OpenCode's free tier is rate-limited **per exit IP**. The moment one IP is throttled, free models stop responding with `FreeUsageLimitError` (`429`) even though the model itself is fine. A rotating proxy hands each connection a new IP, and a retry moves the request onto a working one.
+
+This plugin:
+
+- Diverts only `*-free` model requests to a loopback bridge; everything else stays direct.
+- Relays each request through your HTTP proxy with **Bun's native `proxy` support** (no hand-rolled TLS tunnel).
+- Retries transient failures (and rate limits) on a **fresh proxy connection**, so a new exit IP is used per attempt.
+- Streams responses (SSE) back to OpenCode unchanged, and forwards request bodies verbatim (including gzip).
+
+## Install
+
+```bash
+bun add opencode-free-proxy-router
+```
+
+Then add it to your OpenCode config (`opencode.json`):
+
+```json
+{
+  "plugins": ["opencode-free-proxy-router"]
+}
+```
+
+Or reference a local checkout by path:
+
+```json
+{
+  "plugins": ["/absolute/path/to/opencode-free-proxy-router"]
+}
+```
+
+## Configure
+
+On first run the plugin **creates a template config** in opencode's config directory, then reads it (and any `OPENCODE_FREE_*` env override) on every start:
+
+| OS      | Config file location                                                                |
+| ------- | ----------------------------------------------------------------------------------- |
+| Linux   | `$XDG_CONFIG_HOME/opencode/free-proxy-router.json` (default `~/.config/opencode/…`) |
+| macOS   | `~/Library/Application Support/opencode/free-proxy-router.json`                     |
+| Windows | `%APPDATA%\opencode\free-proxy-router.json`                                         |
+
+These match opencode's own config dir on each platform. Fill in `httpProxy` and restart opencode. If no valid proxy is found the plugin logs a message and goes **inactive** (free models simply go direct) — it will not crash opencode.
+
+`free-proxy-router.json`:
+
+```json
+{
+  "httpProxy": "http://user:pass@proxy-host:8888",
+  "maxRetries": 10,
+  "backoffMs": 1000,
+  "maxBackoffMs": 15000
+}
+```
+
+| Key            | Env override                   | Default | Meaning                                           |
+| -------------- | ------------------------------ | ------- | ------------------------------------------------- |
+| `httpProxy`    | `OPENCODE_FREE_HTTP_PROXY`     | —       | HTTP/HTTPS proxy URL. **Required**; fails closed. |
+| `maxRetries`   | `OPENCODE_FREE_MAX_RETRIES`    | `8`     | Extra attempts after the first failure.           |
+| `backoffMs`    | `OPENCODE_FREE_BACKOFF_MS`     | `1000`  | Base delay for transport-error backoff (ms).      |
+| `maxBackoffMs` | `OPENCODE_FREE_MAX_BACKOFF_MS` | `15000` | Cap for transport-error backoff (ms).             |
+
+Rate-limited responses are retried **immediately on a fresh connection** (a new exit IP needs no waiting); only transport errors use exponential backoff. Each attempt sends `connection: close` and disables keep-alive, so the proxy opens a **new connection — hence a new rotated exit IP — for every attempt** instead of reusing a pooled one.
+
+The proxy URL is validated as `http://` or `https://`; if it is missing or malformed the plugin logs a message and stays inactive (free models go direct) rather than crashing opencode.
+
+## How it works
+
+```
+OpenCode ──model.request hook──► rewrite baseURL for *-free models
+                                        │
+                                        ▼
+                         loopback bridge (127.0.0.1)
+                                        │
+                        Bun fetch({ proxy }) + retry
+                                        │
+                                        ▼
+                              rotating HTTP proxy ──► upstream
+```
+
+1. The plugin starts a loopback HTTP server (127.0.0.1 only).
+2. It registers a `model.request` hook scoped to the `opencode` provider. When the model id ends in `-free`, the hook moves the real upstream base URL into an internal `x-fpr-target` header and points `baseURL` at the bridge.
+3. The bridge rebuilds the upstream URL, relays the request through the proxy, retries transient/rate-limit failures, and streams the response back.
+
+The `x-fpr-target` header is stripped before anything reaches the upstream.
+
+## Compatibility
+
+- **Runtime:** Bun ≥ 1.1 (OpenCode bundles Bun; this plugin relies on `fetch({ proxy })`, which Bun supports for HTTPS with auth and TLS verification).
+- **OpenCode:** the v2 plugin API (`setup(ctx)` + `ctx.session.hook("model.request", …)`).
+
+## Development
+
+```bash
+bun install            # also installs the pre-commit hook
+bun run check          # biome check (lint + format + imports), read-only
+bun run check:fix      # auto-fix formatting/lint
+bun run typecheck      # tsc --noEmit (src)
+bun run typecheck:test # tsc --noEmit (src + tests)
+bun run test           # Vitest unit suite (100% coverage gate)
+bun run test:watch     # Vitest in watch mode
+bun run test:e2e       # deterministic integration: fake upstream + fake rotating proxy
+bun run ci             # biome ci + typecheck + vitest --coverage + e2e (what CI runs)
+```
+
+### Testing
+
+- **Unit tests** — [Vitest](https://vitest.dev) (`test/*.test.ts`), enforced at **100%** statements/branches/functions/lines via `vitest.config.ts`. Coverage covers every `src/**` module; the root `index.ts` is a re-export shim and is excluded.
+- **Integration tests** — `test/e2e.mjs` (Bun) drives the real plugin through `setup` → hook → bridge against a fake upstream and fake rotating proxy.
+
+Formatting and linting are enforced by [Biome](https://biomejs.dev) (`biome.json`); a pre-commit hook and the GitHub Actions workflow both gate on it.
+
+The test suite spins up a fake upstream (429, 429, 200), a fake proxy, and drives the real plugin through `setup`, the hook, and the bridge — covering retry rotation, gzip bodies, SSE streaming, concurrency, and free-vs-paid routing.
+
+## Releases
+
+Versioning, `CHANGELOG.md`, git tags, and `npm publish` are **fully automated** by [semantic-release](https://semantic-release.gitbook.io) from [Conventional Commits](https://www.conventionalcommits.org): `fix:` → patch, `feat:` → minor, `feat!:`/`BREAKING CHANGE` → major. See [RELEASING.md](./RELEASING.md) for the workflow, required secrets, and — if you develop locally — how to avoid rebase churn after each auto-release commit.
+
+## License
+
+[MIT](./LICENSE)

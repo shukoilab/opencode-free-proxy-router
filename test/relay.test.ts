@@ -1,0 +1,535 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  backoff,
+  type FetchFn,
+  forwardableHeaders,
+  proxyFetch,
+  readBody,
+  relay,
+  relayableResponseHeaders,
+  resolveUpstream,
+  TARGET_HEADER,
+} from "../src/relay.js";
+
+const policy = { httpProxy: "http://p:1", maxRetries: 2, backoffMs: 0, maxBackoffMs: 0 };
+
+/** A fetch double that returns each response in order, then repeats the last. */
+function fakeFetch(responses: Array<(init: RequestInit) => Promise<Response>>): {
+  fn: FetchFn;
+  calls: RequestInit[];
+} {
+  const calls: RequestInit[] = [];
+  let i = 0;
+  const fn: FetchFn = async (_url, init) => {
+    calls.push(init);
+    const r = responses[Math.min(i, responses.length - 1)];
+    i++;
+    return r(init);
+  };
+  return { fn, calls };
+}
+
+const json = (status: number, body = "{}") =>
+  new Response(body, { status, headers: { "content-type": "application/json" } });
+
+describe("backoff", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("grows exponentially with attempt", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const cfg = { backoffMs: 100, maxBackoffMs: 10000 };
+    expect(backoff(0, cfg)).toBe(100);
+    expect(backoff(1, cfg)).toBe(200);
+    expect(backoff(3, cfg)).toBe(800);
+  });
+
+  it("caps at maxBackoffMs", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    expect(backoff(20, { backoffMs: 100, maxBackoffMs: 500 })).toBe(500);
+  });
+
+  it("adds bounded jitter (0-249ms)", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.999);
+    const d = backoff(0, { backoffMs: 0, maxBackoffMs: 1000 });
+    expect(d).toBeGreaterThanOrEqual(0);
+    expect(d).toBeLessThan(250);
+  });
+});
+
+describe("forwardableHeaders", () => {
+  it("drops hop-by-hop and the internal target header", () => {
+    const out = forwardableHeaders({
+      host: "x",
+      connection: "keep-alive",
+      "content-length": "10",
+      "transfer-encoding": "chunked",
+      [TARGET_HEADER]: "http://up",
+      "content-type": "application/json",
+      authorization: "Bearer abc",
+    });
+    expect(out).toEqual({ "content-type": "application/json", authorization: "Bearer abc" });
+  });
+
+  it("joins array header values with a comma", () => {
+    const out = forwardableHeaders({ "x-multi": ["a", "b"] as unknown as string });
+    expect(out["x-multi"]).toBe("a, b");
+  });
+
+  it("skips undefined values", () => {
+    const out = forwardableHeaders({ "x-undefined": undefined, accept: "*/*" });
+    expect(out).toEqual({ accept: "*/*" });
+  });
+});
+
+describe("relayableResponseHeaders", () => {
+  it("strips content-encoding and content-length", () => {
+    const h = new Headers({ "content-encoding": "gzip", "content-length": "42", "x-ok": "1" });
+    expect(relayableResponseHeaders(h)).toEqual({ "x-ok": "1" });
+  });
+});
+
+describe("resolveUpstream", () => {
+  it("returns null when the target header is missing", () => {
+    expect(resolveUpstream(undefined, "/chat")).toBeNull();
+  });
+
+  it("returns null when the target is not a URL", () => {
+    expect(resolveUpstream("not a url", "/chat")).toBeNull();
+  });
+
+  it("joins the target base path with the inbound path and query", () => {
+    const url = resolveUpstream("https://api.h/v1", "/chat?x=1");
+    expect(url).toBe("https://api.h/v1/chat?x=1");
+  });
+
+  it("strips trailing slashes from the target base path", () => {
+    expect(resolveUpstream("https://api.h/v1///", "/models")).toBe("https://api.h/v1/models");
+  });
+
+  it("preserves port and protocol", () => {
+    expect(resolveUpstream("http://api.h:8080", "/x")).toBe("http://api.h:8080/x");
+  });
+});
+
+describe("proxyFetch", () => {
+  it("returns a non-retryable response on the first call", async () => {
+    const { fn, calls } = fakeFetch([async () => json(200)]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      policy,
+      new AbortController().signal,
+      fn
+    );
+    expect(r.status).toBe(200);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("sends connection: close and keepalive: false on every attempt", async () => {
+    const { fn, calls } = fakeFetch([async () => json(200)]);
+    await proxyFetch(
+      "http://u",
+      { method: "POST", headers: { a: "b" } },
+      policy,
+      new AbortController().signal,
+      fn
+    );
+    expect((calls[0].headers as Record<string, string>).connection).toBe("close");
+    expect(calls[0].keepalive).toBe(false);
+    expect((calls[0] as RequestInit & { proxy?: string }).proxy).toBe("http://p:1");
+  });
+
+  it("retries a 429 immediately (no backoff) and succeeds", async () => {
+    const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      policy,
+      new AbortController().signal,
+      fn
+    );
+    expect(r.status).toBe(200);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("returns the last 429 when the retry budget is exhausted", async () => {
+    const { fn, calls } = fakeFetch([async () => json(429)]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      policy,
+      new AbortController().signal,
+      fn
+    );
+    expect(r.status).toBe(429);
+    expect(calls).toHaveLength(policy.maxRetries + 1);
+  });
+
+  it("retries a 503 (with 5xx backoff) then succeeds", async () => {
+    const { fn, calls } = fakeFetch([async () => json(503), async () => json(200)]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      policy,
+      new AbortController().signal,
+      fn
+    );
+    expect(r.status).toBe(200);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("retries transport errors then succeeds", async () => {
+    const { fn, calls } = fakeFetch([
+      async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      async () => json(200),
+    ]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      policy,
+      new AbortController().signal,
+      fn
+    );
+    expect(r.status).toBe(200);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("throws the last transport error when all attempts fail", async () => {
+    const { fn } = fakeFetch([
+      async () => {
+        throw new Error("boom");
+      },
+    ]);
+    await expect(
+      proxyFetch(
+        "http://u",
+        { method: "POST", headers: {} },
+        policy,
+        new AbortController().signal,
+        fn
+      )
+    ).rejects.toThrow("boom");
+  });
+
+  it("throws immediately when the signal is already aborted", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const { fn, calls } = fakeFetch([async () => json(200)]);
+    await expect(
+      proxyFetch("http://u", { method: "POST", headers: {} }, policy, ac.signal, fn)
+    ).rejects.toThrow(/dibatalkan/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("throws a non-Error rejection wrapped as an Error", async () => {
+    const { fn } = fakeFetch([
+      async () => {
+        throw "string-error";
+      },
+    ]);
+    await expect(
+      proxyFetch(
+        "http://u",
+        { method: "POST", headers: {} },
+        { ...policy, maxRetries: 0 },
+        new AbortController().signal,
+        fn
+      )
+    ).rejects.toThrow("string-error");
+  });
+
+  it("resolves sleep early when aborted during a 5xx backoff", async () => {
+    const ac = new AbortController();
+    let calls = 0;
+    const fn: FetchFn = async () => {
+      calls++;
+      // First attempt 503 with a real (non-zero) backoff; abort shortly after sleep starts.
+      setTimeout(() => ac.abort(), 20);
+      return json(503);
+    };
+    const slow = { ...policy, backoffMs: 5000, maxBackoffMs: 5000 };
+    await expect(
+      proxyFetch("http://u", { method: "POST", headers: {} }, slow, ac.signal, fn)
+    ).rejects.toThrow(/dibatalkan/);
+    expect(calls).toBe(1);
+  });
+
+  it("completes a real (non-aborted) backoff sleep then retries", async () => {
+    vi.useFakeTimers();
+    const ac = new AbortController();
+    const { fn, calls } = fakeFetch([async () => json(503), async () => json(200)]);
+    const cfg = { ...policy, backoffMs: 10, maxBackoffMs: 10 };
+    const p = proxyFetch("http://u", { method: "POST", headers: {} }, cfg, ac.signal, fn);
+    await vi.runAllTimersAsync();
+    const r = await p;
+    expect(r.status).toBe(200);
+    expect(calls).toHaveLength(2);
+    vi.useRealTimers();
+  });
+
+  it("rethrows the transport error immediately when aborted inside catch", async () => {
+    const ac = new AbortController();
+    const fn: FetchFn = async () => {
+      // Abort the signal just before the fetch rejects, so catch() sees signal.aborted true.
+      ac.abort();
+      throw new Error("net-fail");
+    };
+    await expect(
+      proxyFetch("http://u", { method: "POST", headers: {} }, policy, ac.signal, fn)
+    ).rejects.toThrow("net-fail");
+  });
+});
+
+// ---- helpers to drive `relay` with mock req/res ----
+
+/** Build a minimal IncomingMessage that emits the body via `data`/`end` events like a real stream. */
+function mockReq(headers: Record<string, string | undefined>, body = "", method = "POST") {
+  const chunks = body ? [Buffer.from(body)] : [];
+  return {
+    headers,
+    method,
+    url: "/chat",
+    on(event: string, cb: (arg?: unknown) => void) {
+      if (event === "data") queueMicrotask(() => chunks.forEach((c) => void cb(c)));
+      if (event === "end") queueMicrotask(() => cb());
+      return this;
+    },
+  } as unknown as IncomingMessage;
+}
+
+/** Build a mock ServerResponse that records what was written. */
+function mockRes() {
+  const rec = {
+    status: 0,
+    headers: {} as Record<string, string>,
+    body: "",
+    ended: false,
+    headersSent: false,
+    writableEnded: false,
+  };
+  const res = {
+    get headersSent() {
+      return rec.headersSent;
+    },
+    get writableEnded() {
+      return rec.ended;
+    },
+    writeHead(status: number, headers: Record<string, string>) {
+      rec.status = status;
+      rec.headers = headers;
+      rec.headersSent = true;
+      return res;
+    },
+    write(chunk: Uint8Array) {
+      rec.body += Buffer.from(chunk).toString();
+      return true;
+    },
+    end(chunk?: string) {
+      if (chunk) rec.body += chunk;
+      rec.ended = true;
+      return res;
+    },
+    on() {
+      return res;
+    },
+    off() {
+      return res;
+    },
+  } as unknown as ServerResponse;
+  return { res, rec };
+}
+
+describe("readBody", () => {
+  it("concatenates a multi-chunk body", async () => {
+    const req = {
+      on(event: string, cb: (arg?: unknown) => void) {
+        if (event === "data") {
+          queueMicrotask(() => {
+            cb(Buffer.from("ab"));
+            cb("cd");
+          });
+        }
+        if (event === "end") queueMicrotask(() => cb());
+        return this;
+      },
+    } as unknown as IncomingMessage;
+    const body = await readBody(req);
+    expect(body.toString()).toBe("abcd");
+  });
+
+  it("rejects when the stream errors", async () => {
+    const req = {
+      on(event: string, cb: (arg?: unknown) => void) {
+        if (event === "error") queueMicrotask(() => cb(new Error("stream-fail")));
+        return this;
+      },
+    } as unknown as IncomingMessage;
+    await expect(readBody(req)).rejects.toThrow("stream-fail");
+  });
+});
+
+describe("relay", () => {
+  it("returns 502 proxy_no_target when the target header is missing", async () => {
+    const { res, rec } = mockRes();
+    await relay(mockReq({}), res, policy);
+    expect(rec.status).toBe(502);
+    expect(rec.body).toContain("proxy_no_target");
+  });
+
+  it("accepts an array-valued target header (takes the first) and falls back url/method/body", async () => {
+    const seen: Array<{ method?: string; url?: string; body?: string }> = [];
+    const fetchFn: FetchFn = async (url, init) => {
+      seen.push({ url, method: init.method, body: init.body as string | undefined });
+      return new Response("ok", { status: 200 });
+    };
+    const { res } = mockRes();
+    // array target header + no req.url + no req.method + empty body
+    const req = mockReq(
+      { [TARGET_HEADER]: ["https://api.h/v1", "https://other"] as unknown as string },
+      "",
+      ""
+    );
+    (req as unknown as { url?: string }).url = undefined;
+    (req as unknown as { method?: string }).method = undefined;
+    await relay(req, res, policy, fetchFn);
+    expect(seen[0].url).toBe("https://api.h/v1/");
+    expect(seen[0].method).toBe("POST"); // defaulted
+    expect(seen[0].body).toBeUndefined(); // empty body → undefined
+  });
+
+  it("streams an upstream response and strips content-encoding", async () => {
+    const { res, rec } = mockRes();
+    const fetchFn: FetchFn = async () =>
+      new Response("hello", { status: 200, headers: { "content-encoding": "gzip", "x-ok": "1" } });
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }), res, policy, fetchFn);
+    expect(rec.status).toBe(200);
+    expect(rec.body).toBe("hello");
+    expect(rec.headers["content-encoding"]).toBeUndefined();
+    expect(rec.headers["x-ok"]).toBe("1");
+  });
+
+  it("ends with no body when the upstream has no body", async () => {
+    const { res, rec } = mockRes();
+    const fetchFn: FetchFn = async () => new Response(null, { status: 204 });
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, "", "GET"), res, policy, fetchFn);
+    expect(rec.status).toBe(204);
+    expect(rec.body).toBe("");
+  });
+
+  it("forwards the request body to the upstream", async () => {
+    const seen: string[] = [];
+    const fetchFn: FetchFn = async (_url, init) => {
+      seen.push(Buffer.from(init.body as Buffer).toString());
+      return new Response("ok", { status: 200 });
+    };
+    const { res } = mockRes();
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}'), res, policy, fetchFn);
+    expect(seen[0]).toBe('{"a":1}');
+  });
+
+  it("returns 502 proxy_relay_exhausted when proxyFetch throws", async () => {
+    const { res, rec } = mockRes();
+    const fetchFn: FetchFn = async () => {
+      throw new Error("down");
+    };
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }), res, policy, fetchFn);
+    expect(rec.status).toBe(502);
+    expect(rec.body).toContain("proxy_relay_exhausted");
+  });
+
+  it("stops streaming when the client response is already ended (writeChunk early-return)", async () => {
+    const { res, rec } = mockRes();
+    // Force writableEnded true so writeChunk's first branch returns immediately.
+    (rec as { ended: boolean }).ended = true;
+    const fetchFn: FetchFn = async () => new Response("payload", { status: 200 });
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }), res, policy, fetchFn);
+    // Body may be empty because writes are skipped after end; status still set.
+    expect(rec.status).toBe(200);
+  });
+
+  it("honors backpressure when write() returns false (drain path)", async () => {
+    const rec = { status: 0, headers: {} as Record<string, string>, body: "", ended: false };
+    let writes = 0;
+    const res = {
+      headersSent: false,
+      writableEnded: false,
+      writeHead(s: number, h: Record<string, string>) {
+        rec.status = s;
+        rec.headers = h;
+        return res;
+      },
+      write(chunk: Uint8Array) {
+        writes++;
+        rec.body += Buffer.from(chunk).toString();
+        // First write signals backpressure, then async "drain" fires.
+        if (writes === 1) {
+          queueMicrotask(() => drainCb?.());
+          return false;
+        }
+        return true;
+      },
+      end(chunk?: string) {
+        if (chunk) rec.body += chunk;
+        rec.ended = true;
+        return res;
+      },
+      on(event: string, cb: () => void) {
+        if (event === "drain") drainCb = cb;
+        return res;
+      },
+      off() {
+        return res;
+      },
+    } as unknown as ServerResponse;
+    let drainCb: (() => void) | undefined;
+
+    const fetchFn: FetchFn = async () => new Response("ab", { status: 200 });
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }), res, policy, fetchFn);
+    expect(rec.body).toBe("ab");
+  });
+
+  it("returns early without writing when the client aborted (relay catch, aborted)", async () => {
+    // Simulate client disconnect: res emits close before the body is written.
+    const rec = { status: 0, headersSent: false, body: "", ended: false };
+    const res = {
+      get headersSent() {
+        return rec.headersSent;
+      },
+      get writableEnded() {
+        return false;
+      },
+      on(event: string, cb: () => void) {
+        if (event === "close") queueMicrotask(cb);
+        return res;
+      },
+      writeHead(s: number) {
+        rec.status = s;
+        rec.headersSent = true;
+        return res;
+      },
+      write() {
+        rec.body += "X";
+        return true;
+      },
+      end() {
+        rec.ended = true;
+        return res;
+      },
+      off() {
+        return res;
+      },
+    } as unknown as ServerResponse;
+
+    // fetch hangs until aborted; the close handler aborts it.
+    const fetchFn: FetchFn = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }), res, policy, fetchFn);
+    expect(rec.headersSent).toBe(false); // aborted before writeHead
+    expect(rec.body).toBe("");
+  });
+});
