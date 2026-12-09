@@ -1,3 +1,10 @@
+## [1.1.1](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.1.0...v1.1.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **retry:** stop re-forcing proxy requests once the limit lock is held ([612fffb](https://github.com/shukoilab/opencode-free-proxy-router/commit/612fffbb44623e47145ea452331cb6140003ae2c))
+
 # [1.1.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.0.0...v1.1.0) (2026-12-08)
 
 
