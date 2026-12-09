@@ -80,7 +80,9 @@ describe("startBridge", () => {
       return fake;
     }) as unknown as typeof http.default.createServer);
 
-    await expect(startBridge(cfg, undefined, async () => {})).rejects.toThrow(/port loopback/);
+    await expect(startBridge(cfg, undefined, async () => {})).rejects.toThrow(
+      /loopback bridge port/
+    );
     spy.mockRestore();
   });
 });

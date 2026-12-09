@@ -30,19 +30,19 @@ describe("requireProxyUrl", () => {
   });
 
   it("throws on an empty string", () => {
-    expect(() => requireProxyUrl("")).toThrow(/httpProxy belum diisi/);
+    expect(() => requireProxyUrl("")).toThrow(/httpProxy is not set/);
   });
 
   it("throws on a non-URL string", () => {
-    expect(() => requireProxyUrl("not a url")).toThrow(/bukan URL valid/);
+    expect(() => requireProxyUrl("not a url")).toThrow(/is not a valid URL/);
   });
 
   it("throws on a non-http(s) scheme", () => {
-    expect(() => requireProxyUrl("ftp://h:21")).toThrow(/skema proxy harus/);
+    expect(() => requireProxyUrl("ftp://h:21")).toThrow(/proxy scheme must be/);
   });
 
   it("throws on a socks scheme", () => {
-    expect(() => requireProxyUrl("socks5://h:1080")).toThrow(/skema proxy harus/);
+    expect(() => requireProxyUrl("socks5://h:1080")).toThrow(/proxy scheme must be/);
   });
 });
 
@@ -96,7 +96,7 @@ describe("parseConfigFile / readConfigFile", () => {
 
   it("throws a fatal error on invalid JSON", () => {
     const path = new URL("./fixtures/invalid.json", import.meta.url).pathname;
-    expect(() => parseConfigFile(path)).toThrow(/gagal parsing/);
+    expect(() => parseConfigFile(path)).toThrow(/failed to parse/);
   });
 
   it("reads the first existing candidate", () => {
@@ -181,11 +181,11 @@ describe("loadConfigFrom", () => {
   it("throws on a non-numeric retry value", () => {
     expect(() =>
       loadConfigFrom({ httpProxy: "http://h:1" }, { OPENCODE_FREE_MAX_RETRIES: "abc" })
-    ).toThrow(/nilai numerik tidak valid/);
+    ).toThrow(/invalid numeric value/);
   });
 
   it("throws when neither env nor file provides a proxy (empty fallback branch)", () => {
-    expect(() => loadConfigFrom({}, {})).toThrow(/httpProxy belum diisi/);
+    expect(() => loadConfigFrom({}, {})).toThrow(/httpProxy is not set/);
   });
 });
 

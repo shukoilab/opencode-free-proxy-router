@@ -220,7 +220,7 @@ describe("proxyFetch", () => {
     const { fn, calls } = fakeFetch([async () => json(200)]);
     await expect(
       proxyFetch("http://u", { method: "POST", headers: {} }, policy, ac.signal, fn)
-    ).rejects.toThrow(/dibatalkan/);
+    ).rejects.toThrow(/aborted by the client/);
     expect(calls).toHaveLength(0);
   });
 
@@ -253,7 +253,7 @@ describe("proxyFetch", () => {
     const slow = { ...policy, backoffMs: 5000, maxBackoffMs: 5000 };
     await expect(
       proxyFetch("http://u", { method: "POST", headers: {} }, slow, ac.signal, fn)
-    ).rejects.toThrow(/dibatalkan/);
+    ).rejects.toThrow(/aborted by the client/);
     expect(calls).toBe(1);
   });
 

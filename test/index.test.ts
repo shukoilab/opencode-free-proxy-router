@@ -138,6 +138,17 @@ describe("makeRetryHook", () => {
     expect(store.isLocked(1000)).toBe(true); // still locks
     expect(ctx.decision).toBeUndefined(); // but no more forced retries
   });
+
+  it("does NOT force a retry when the lock is already held (proxy path also limited)", () => {
+    // Already locked means the request was routed through the proxy, which is also limited.
+    // Looping another proxy round is futile; surface the error instead.
+    const store = storeAt(1000, true);
+    const before = store.snapshot().resetAt;
+    const ctx = retryCtx({ attempt: 1 });
+    makeRetryHook(store, () => 1000)(ctx);
+    expect(ctx.decision).toBeUndefined();
+    expect(store.snapshot().resetAt).toBe(before); // lock not re-windowed
+  });
 });
 
 describe("activate", () => {
@@ -209,7 +220,7 @@ describe("default setup", () => {
     const cleanup = await plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
     await expect(cleanup()).resolves.toBeUndefined();
-    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("NONAKTIF"));
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("INACTIVE"));
   });
 
   it("activates and disposes when a valid proxy is configured via env", async () => {
@@ -235,7 +246,7 @@ describe("default setup", () => {
       .spyOn(config, "bootstrapConfigFile")
       .mockReturnValue(join(tmpXdg, "opencode", "free-proxy-router.json"));
     const cleanup = await plugin.setup(ctx);
-    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("dibuatkan file config"));
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("created config file"));
     spy.mockRestore();
     await cleanup();
   });

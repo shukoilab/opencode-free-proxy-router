@@ -147,7 +147,7 @@ export async function proxyFetch(
 ): Promise<Response> {
   let lastError: unknown = null;
   for (let attempt = 0; attempt <= cfg.maxRetries; attempt++) {
-    if (signal.aborted) throw new Error("Request dibatalkan oleh klien.");
+    if (signal.aborted) throw new Error("Request aborted by the client.");
     try {
       const resp = await fetchFn(url, {
         method: init.method,
@@ -222,7 +222,7 @@ export async function relay(
       res.end(
         JSON.stringify({
           error: {
-            message: "Permintaan tanpa target upstream yang valid; tidak dapat diteruskan.",
+            message: "Request has no valid upstream target; cannot relay.",
             type: "proxy_no_target",
           },
         })
@@ -272,7 +272,7 @@ export async function relay(
     res.end(
       JSON.stringify({
         error: {
-          message: `Relay gagal setelah ${cfg.maxRetries}x retry: ${String(err)}`,
+          message: `Relay failed after ${cfg.maxRetries} retries: ${String(err)}`,
           type: "proxy_relay_exhausted",
         },
       })

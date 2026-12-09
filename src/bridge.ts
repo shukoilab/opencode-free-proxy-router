@@ -35,7 +35,7 @@ export function startBridge(
     });
 
     server.once("error", (err) => {
-      console.error(`[free-proxy-router] FATAL: bridge gagal listen: ${String(err)}`);
+      console.error(`[free-proxy-router] FATAL: bridge failed to listen: ${String(err)}`);
       reject(err);
     });
 
@@ -43,11 +43,13 @@ export function startBridge(
       const addr = server.address();
       if (!addr || typeof addr === "string") {
         server.close();
-        reject(new Error("Gagal mendapatkan port loopback bridge."));
+        reject(new Error("Failed to obtain a loopback bridge port."));
         return;
       }
       const baseURL = formatBaseURL(addr.port);
-      console.error(`[free-proxy-router] aktif: model *-free dialihkan via proxy ke ${baseURL}`);
+      console.error(
+        `[free-proxy-router] ready: bridge listening at ${baseURL} (used when rate-limited)`
+      );
       resolve({
         baseURL,
         close: () => server.close(),

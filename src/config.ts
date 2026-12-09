@@ -82,18 +82,18 @@ export function configFileCandidates(c: ConfigEnv): string[] {
 export function requireProxyUrl(raw: string): string {
   if (!raw) {
     throw new Error(
-      `[free-proxy-router] FATAL: httpProxy belum diisi di ${CONFIG_NAME} maupun OPENCODE_FREE_HTTP_PROXY.`
+      `[free-proxy-router] FATAL: httpProxy is not set in ${CONFIG_NAME} or OPENCODE_FREE_HTTP_PROXY.`
     );
   }
   let parsed: URL;
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`[free-proxy-router] FATAL: httpProxy bukan URL valid: ${raw}`);
+    throw new Error(`[free-proxy-router] FATAL: httpProxy is not a valid URL: ${raw}`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(
-      `[free-proxy-router] FATAL: skema proxy harus http:// atau https:// (ditemukan ${parsed.protocol}).`
+      `[free-proxy-router] FATAL: proxy scheme must be http:// or https:// (found ${parsed.protocol}).`
     );
   }
   return raw;
@@ -106,7 +106,7 @@ export function requireProxyUrl(raw: string): string {
 function num(value: unknown, fallback: number, min: number, max: number): number {
   const n = Number(value ?? fallback);
   if (!Number.isFinite(n)) {
-    throw new Error(`[free-proxy-router] FATAL: nilai numerik tidak valid: ${String(value)}`);
+    throw new Error(`[free-proxy-router] FATAL: invalid numeric value: ${String(value)}`);
   }
   return Math.min(Math.max(Math.trunc(n), min), max);
 }
@@ -119,7 +119,7 @@ export function parseConfigFile(path: string): ConfigFile {
   try {
     return JSON.parse(readFileSync(path, "utf8")) as ConfigFile;
   } catch (err) {
-    throw new Error(`[free-proxy-router] FATAL: gagal parsing ${path}: ${String(err)}`);
+    throw new Error(`[free-proxy-router] FATAL: failed to parse ${path}: ${String(err)}`);
   }
 }
 
