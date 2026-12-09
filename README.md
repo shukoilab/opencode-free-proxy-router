@@ -10,17 +10,17 @@
 [![Vitest](https://img.shields.io/badge/tested%20with-Vitest-%23729B1A?logo=vitest&logoColor=white)](https://vitest.dev)
 [![coverage](https://img.shields.io/badge/coverage-100%25-brightgreen.svg)](#testing)
 
-An [OpenCode](https://opencode.ai) plugin that routes every free model — any model whose id ends in `-free` — through a rotating HTTP proxy, with automatic retry on a fresh exit IP. When the free tier rate-limits your IP, the next attempt leaves through a different IP, so free-model usage keeps working.
+An [OpenCode](https://opencode.ai) plugin that keeps free models — any model whose id ends in `-free` — working past the free-tier rate limit. Traffic goes direct normally; once a limit (`429`) is seen, the plugin routes those models through a rotating HTTP proxy and retries on a fresh exit IP until the limit window resets.
 
-Paid models are never touched: only `*-free` model traffic is intercepted.
+Paid models are never touched: only `*-free` model traffic is ever intercepted.
 
 ## Why
 
-OpenCode's free tier is rate-limited **per exit IP**. The moment one IP is throttled, free models stop responding with `FreeUsageLimitError` (`429`) even though the model itself is fine. A rotating proxy hands each connection a new IP, and a retry moves the request onto a working one.
+OpenCode's free tier is rate-limited (by exit IP, and in some cases by account). The moment an IP is throttled, free models stop responding with `FreeUsageLimitError` (`429`) even though the model itself is fine. A rotating proxy hands each connection a new IP, and a retry moves the request onto a working one.
 
 This plugin:
 
-- Diverts only `*-free` model requests to a loopback bridge; everything else stays direct.
+- Routes only `*-free` model requests to a loopback bridge while a rate limit is active; they go direct otherwise, and non-free models always stay direct.
 - Relays each request through your HTTP proxy with **Bun's native `proxy` support** (no hand-rolled TLS tunnel).
 - Retries transient failures (and rate limits) on a **fresh proxy connection**, so a new exit IP is used per attempt.
 - Streams responses (SSE) back to OpenCode unchanged, and forwards request bodies verbatim (including gzip).
@@ -28,18 +28,10 @@ This plugin:
 ## Install
 
 ```bash
-bun add opencode-free-proxy-router
+opencode plugin add opencode-free-proxy-router@latest
 ```
 
-Then add it to your OpenCode config (`opencode.json`):
-
-```json
-{
-  "plugins": ["opencode-free-proxy-router"]
-}
-```
-
-Or reference a local checkout by path:
+This installs the package and adds it to your global config automatically — no manual config edit needed. To use a local checkout instead, point the config at its path:
 
 ```json
 {
@@ -96,8 +88,9 @@ OpenCode ──model.request hook──► rewrite baseURL for *-free models
 ```
 
 1. The plugin starts a loopback HTTP server (127.0.0.1 only).
-2. It registers a `model.request` hook scoped to the `opencode` provider. When the model id ends in `-free`, the hook moves the real upstream base URL into an internal `x-fpr-target` header and points `baseURL` at the bridge.
-3. The bridge rebuilds the upstream URL, relays the request through the proxy, retries transient/rate-limit failures, and streams the response back.
+2. It registers `model.request` and `retry` hooks scoped to the `opencode` provider. A `-free` model goes direct until a limit is seen; a `429` makes the `retry` hook take a lock (until the reset time) and force one retry.
+3. While the lock is held, the `model.request` hook moves the real upstream base URL into an internal `x-fpr-target` header and points `baseURL` at the bridge. Unlocked requests are left untouched.
+4. The bridge rebuilds the upstream URL, relays the request through the proxy, retries transient/rate-limit failures on fresh exit IPs, extends the lock from the proxy's `retry-after` if the proxy path is also limited, and streams the response back.
 
 The `x-fpr-target` header is stripped before anything reaches the upstream.
 
