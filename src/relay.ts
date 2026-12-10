@@ -46,6 +46,26 @@ export interface ProxyPolicy {
  */
 export type LimitObserver = (retryAfterMs: number | null) => void;
 
+/** Placeholder in `httpProxy`; providers such as Bright Data rotate the exit IP per session id. */
+const TIMESTAMP_TOKEN = "{timestamp}";
+
+/** Last timestamp handed out, so two attempts in the same millisecond still get distinct values. */
+let lastTimestamp = 0;
+
+/**
+ * @purpose Expand every `{timestamp}` in the proxy URL with a unique Unix timestamp in milliseconds.
+ * @rationale A session id in the proxy URL is what pins a rotating provider to one exit IP; replacing it per
+ * attempt is what makes a retry leave through a fresh IP. Milliseconds alone can collide between two fast
+ * attempts, so each value is bumped past the previous one.
+ * @returns The URL with the placeholder replaced, or unchanged when it has none.
+ * @invariants Values are strictly increasing, hence unique for the lifetime of the process.
+ */
+export function renderProxyUrl(raw: string): string {
+  if (!raw.includes(TIMESTAMP_TOKEN)) return raw;
+  lastTimestamp = Math.max(Date.now(), lastTimestamp + 1);
+  return raw.replaceAll(TIMESTAMP_TOKEN, String(lastTimestamp));
+}
+
 /**
  * @purpose Wait `ms`, resolving early (never rejecting) when the signal aborts.
  * @invariants Always resolves; removes the abort listener and clears the timer on every path.
@@ -130,9 +150,10 @@ export function resolveUpstream(targetRaw: string | undefined, incomingUrl: stri
 
 /**
  * @purpose Fetch an upstream URL through the rotating proxy, retrying transient failures.
- * @rationale Each attempt opens a fresh proxy connection (connection: close, keepalive: false, fresh undici),
+ * @rationale Each attempt opens a fresh proxy connection (connection: close, keepalive: false, fresh undici)
  * so a 429 from one exhausted exit IP is retried immediately on a new IP rather than stalling on its
- * (hours-long) Retry-After. Only transport errors and 5xx back off.
+ * (hours-long) Retry-After. A `{timestamp}` placeholder in the proxy URL is re-rendered per attempt, which is
+ * how session-scoped rotating providers are forced onto a new session/exit IP. Only transport errors and 5xx back off.
  * @param init Reconstructed upstream request (headers already stripped of hop-by-hop fields).
  * @returns The first non-retryable Response, or the last Response once the retry budget is spent.
  * @throws The last transport error when every attempt throws; throws immediately once aborted.
@@ -153,7 +174,7 @@ export async function proxyFetch(
         method: init.method,
         headers: { ...init.headers, connection: "close" },
         body: init.body as BodyInit | undefined,
-        proxy: cfg.httpProxy,
+        proxy: renderProxyUrl(cfg.httpProxy),
         keepalive: false,
         signal,
       } as RequestInit & { proxy: string });

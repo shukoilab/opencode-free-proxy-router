@@ -140,6 +140,23 @@ describe("proxyFetch", () => {
     expect((calls[0] as RequestInit & { proxy?: string }).proxy).toBe("http://p:1");
   });
 
+  it("renders a unique {timestamp} proxy URL on every attempt (fresh exit IP)", async () => {
+    const templated = { ...policy, httpProxy: "http://session-{timestamp}:p@h:1" };
+    const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
+    await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      templated,
+      new AbortController().signal,
+      fn
+    );
+    const proxies = calls.map((c) => (c as RequestInit & { proxy?: string }).proxy ?? "");
+    expect(proxies).toHaveLength(2);
+    expect(proxies[0]).toMatch(/^http:\/\/session-\d+:p@h:1$/);
+    expect(proxies[0]).not.toContain("{timestamp}");
+    expect(proxies[0]).not.toBe(proxies[1]);
+  });
+
   it("retries a 429 immediately (no backoff) and succeeds", async () => {
     const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
     const r = await proxyFetch(

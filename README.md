@@ -64,7 +64,7 @@ These match opencode's own config dir on each platform. Fill in `httpProxy` and 
 
 | Key            | Env override                   | Default | Meaning                                           |
 | -------------- | ------------------------------ | ------- | ------------------------------------------------- |
-| `httpProxy`    | `OPENCODE_FREE_HTTP_PROXY`     | —       | HTTP/HTTPS proxy URL. **Required**; fails closed. |
+| `httpProxy`    | `OPENCODE_FREE_HTTP_PROXY`     | —       | HTTP/HTTPS proxy URL; `{timestamp}` expands per attempt. **Required**; fails closed. |
 | `maxRetries`   | `OPENCODE_FREE_MAX_RETRIES`    | `8`     | Extra attempts after the first failure.           |
 | `backoffMs`    | `OPENCODE_FREE_BACKOFF_MS`     | `1000`  | Base delay for transport-error backoff (ms).      |
 | `maxBackoffMs` | `OPENCODE_FREE_MAX_BACKOFF_MS` | `15000` | Cap for transport-error backoff (ms).             |
@@ -72,6 +72,18 @@ These match opencode's own config dir on each platform. Fill in `httpProxy` and 
 Rate-limited responses are retried **immediately on a fresh connection** (a new exit IP needs no waiting); only transport errors use exponential backoff. Each attempt sends `connection: close` and disables keep-alive, so the proxy opens a **new connection — hence a new rotated exit IP — for every attempt** instead of reusing a pooled one.
 
 The proxy URL is validated as `http://` or `https://`; if it is missing or malformed the plugin logs a message and stays inactive (free models go direct) rather than crashing opencode.
+
+### Session-rotating proxies (`{timestamp}`)
+
+If `httpProxy` contains `{timestamp}`, every attempt replaces it with a **unique Unix timestamp in milliseconds** (strictly increasing, so no two attempts share a value). This is how session-scoped rotating providers are told to hand out a fresh exit IP per retry, e.g. Bright Data:
+
+```json
+{
+  "httpProxy": "http://brd-customer-hl_xxxxxxx-zone-isp_proxy1-session-{timestamp}:password@brd.superproxy.io:44445"
+}
+```
+
+A URL without the placeholder is used verbatim.
 
 ## How it works
 
