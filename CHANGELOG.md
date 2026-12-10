@@ -1,3 +1,10 @@
+# [1.2.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.1.1...v1.2.0) (2026-12-10)
+
+
+### Features
+
+* **proxy:** expand {timestamp} in httpProxy to a unique per-attempt value ([fb1875c](https://github.com/shukoilab/opencode-free-proxy-router/commit/fb1875cf03963cefe6a825253cc54704ecf834be))
+
 ## [1.1.1](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.1.0...v1.1.1) (2026-12-09)
 
 
