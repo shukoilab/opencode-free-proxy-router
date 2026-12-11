@@ -13,7 +13,8 @@
     "README.md",
     "LICENSE",
     "SECURITY.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "scripts"
   ],
   "keywords": [
     "opencode",
@@ -59,7 +60,8 @@
     "release": "semantic-release",
     "release:dry": "semantic-release --dry-run",
     "prepare": "git config core.hooksPath .githooks 2>/dev/null || true",
-    "clean-limit": "bun scripts/clean-limit.ts"
+    "clean-limit": "bun scripts/clean-limit.ts",
+    "install-commands": "bun scripts/install-commands.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",

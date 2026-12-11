@@ -129,7 +129,21 @@ bun run clean-limit --dry-run       # report only, roll back
 bun run clean-limit /path/opencode.db   # one database (or a directory)
 ```
 
-The command drops the error payload, flips the stored outcome to succeeded, deletes stale inbox alerts, and resets the session's idle flag. It never deletes message rows; a failed compaction artifact is the only row removed (opencode cannot decode it once its error is stripped). Stop opencode first for a fully quiescent database; a live run is written in one short transaction and the app may need a restart to show the cleaned rows.
+The command drops the error payload, flips the stored outcome to succeeded, deletes stale inbox alerts, resets the session's idle flag, and clears a stale `fallbackBlockedUntil` in the plugin lock (with its own backup). It never deletes message rows; a failed compaction artifact is the only row removed (opencode cannot decode it once its error is stripped). Stop opencode first for a fully quiescent database; a live run is written in one short transaction and the app may need a restart to show the cleaned rows.
+
+### OpenCode slash commands
+
+Install the `fpr-` commands into the global config and every profile (a backup is written per config):
+
+```bash
+bun run install-commands
+```
+
+- `/fpr-clean-limit` — run `bun run clean-limit`
+- `/fpr-reset-lock` — delete the plugin lock, then run the cleanup
+- `/fpr-status` — show the lock, plugin list, and version (proxy credentials redacted)
+
+They are agent prompts: opencode hands the template to the current agent, which runs the shell command and reports the output. Re-run the installer after moving the repo because the template embeds its path.
 
 ### Fallback when the free tier is exhausted
 
@@ -187,7 +201,8 @@ bun run typecheck:test # tsc --noEmit (src + tests)
 bun run test           # Vitest unit suite (100% coverage gate)
 bun run test:watch     # Vitest in watch mode
 bun run test:e2e       # deterministic integration: fake upstream + fake rotating proxy
-bun run clean-limit    # clear stale provider.free-limit rows from opencode DBs (backup first)
+bun run clean-limit    # clear stale provider.free-limit rows + lock cooldown (backup first)
+bun run install-commands  # add /fpr-* slash commands to opencode configs
 bun run ci             # biome ci + typecheck + vitest --coverage + e2e (what CI runs)
 ```
 
