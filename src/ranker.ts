@@ -18,6 +18,7 @@ export interface RankedModel {
   hasReasoning: boolean;
   hasTools: boolean;
   contextLength: number;
+  supportedParameters: string[];
 }
 
 /** Benchmark entry from models.dev. */
@@ -40,7 +41,7 @@ const AUTO_PATTERN = /(?:^|[/:-])auto(?:$|[/:-])/i;
 let catalogCache: { url: string; expires: number; data: CatalogModel[] } | null = null;
 let indexCache: { url: string; expires: number; data: Record<string, BenchmarkEntry> } | null =
   null;
-const selectionCache = new Map<string, { expires: number; model: string }>();
+const selectionCache = new Map<string, { expires: number; selection: FallbackSelection }>();
 
 /** Clear the in-memory ranker caches (tests / config changes). */
 export function clearRankerCache(): void {
@@ -120,8 +121,10 @@ export function scoreModel(model: CatalogModel, entry: BenchmarkEntry): RankedMo
   }
   const benchmarkAvg = benchmarkCount > 0 ? benchmarkSum / benchmarkCount : 0;
   const hasReasoning = entry?.reasoning === true;
-  const hasTools =
-    entry?.tool_call === true || (model.supported_parameters ?? []).includes("tools");
+  const supportedParameters = (model.supported_parameters ?? []).filter(
+    (param): param is string => typeof param === "string"
+  );
+  const hasTools = entry?.tool_call === true || supportedParameters.includes("tools");
   const contextLength = Number(
     (entry?.limit as { context?: number } | undefined)?.context ?? model.context_length ?? 8192
   );
@@ -139,6 +142,7 @@ export function scoreModel(model: CatalogModel, entry: BenchmarkEntry): RankedMo
     hasReasoning,
     hasTools,
     contextLength,
+    supportedParameters,
   };
 }
 
@@ -162,23 +166,56 @@ export function rankFallbackModels(
     });
 }
 
+const supportsReasoningParam = (model: RankedModel): boolean =>
+  model.supportedParameters.some((param) =>
+    ["reasoning_effort", "reasoning", "thinking"].includes(param)
+  );
+
 /**
- * @purpose Pick a fallback model at or above the original model's rank, else auto, else the best lower.
- * @rationale The fallback should not silently downgrade the session; an equal/higher model comes first,
- * an auto-routing model is the next best choice, and only then the highest remaining candidate.
+ * @purpose Pick a fallback candidate at or above the original rank, preferring one that accepts the reasoning
+ * parameters the caller is about to forward.
+ * @rationale A high-scoring model that ignores `reasoning_effort` is worse than a slightly lower one that
+ * accepts it; only when no at/above candidate supports reasoning do we fall back to score order.
+ * @invariants Pure; returns null for an empty ranking.
+ */
+export function selectFallbackCandidate(
+  originalModel: string,
+  ranked: RankedModel[],
+  index: Record<string, BenchmarkEntry>,
+  wantsReasoning = false
+): RankedModel | null {
+  if (!ranked.length) return null;
+  const original = scoreModel({ id: originalModel }, matchModelEntry(originalModel, index));
+  const concrete = ranked.filter((model) => !AUTO_PATTERN.test(model.id));
+  const atOrAbove = concrete.filter((model) => model.score >= original.score);
+  if (atOrAbove.length) {
+    if (wantsReasoning) {
+      const capable = atOrAbove.find(supportsReasoningParam);
+      if (capable) return capable;
+    }
+    return atOrAbove[0];
+  }
+
+  const auto = ranked.find((model) => AUTO_PATTERN.test(model.id));
+  if (auto) return auto;
+  if (wantsReasoning) {
+    const capable = concrete.find(supportsReasoningParam);
+    if (capable) return capable;
+  }
+  return ranked[0];
+}
+
+/**
+ * @purpose Backward-compatible id-only wrapper around {@link selectFallbackCandidate}.
  * @invariants Pure; returns null for an empty ranking.
  */
 export function selectFallbackModel(
   originalModel: string,
   ranked: RankedModel[],
-  index: Record<string, BenchmarkEntry>
+  index: Record<string, BenchmarkEntry>,
+  wantsReasoning = false
 ): string | null {
-  if (!ranked.length) return null;
-  const original = scoreModel({ id: originalModel }, matchModelEntry(originalModel, index));
-  const concrete = ranked.filter((model) => !AUTO_PATTERN.test(model.id));
-  const atOrAbove = concrete.find((model) => model.score >= original.score);
-  const auto = ranked.find((model) => AUTO_PATTERN.test(model.id));
-  return (atOrAbove ?? auto ?? ranked[0]).id;
+  return selectFallbackCandidate(originalModel, ranked, index, wantsReasoning)?.id ?? null;
 }
 
 /** Load the fallback provider's model catalog (cached). */
@@ -220,26 +257,36 @@ async function loadIndex(
   return data;
 }
 
+/** A resolved fallback model plus the parameters its provider advertises. */
+export interface FallbackSelection {
+  model: string;
+  supportedParameters: string[];
+}
+
 /**
- * @purpose Resolve the model id to send to the fallback provider.
- * @rationale A concrete `fallbackModel` is used verbatim (backward compatible). `"auto"` ranks the
- * provider's free models with the benchmark catalog and picks one at/above the original model's score.
- * @returns The selected id, or null when the fallback is disabled or ranking failed.
- * @invariants Network failures never throw; the last resolved selection is cached per provider+model.
+ * @purpose Resolve the fallback model id and its advertised parameter support.
+ * @rationale A concrete `fallbackModel` is used verbatim with unknown support (empty list, no payload
+ * adaptation). `"auto"` ranks the provider's free models with the benchmark catalog and prefers a candidate
+ * that accepts the reasoning fields the caller is forwarding.
+ * @returns The selection, or null when the fallback is disabled or ranking failed.
+ * @invariants Network failures never throw; selections are cached per provider+model+reasoning-mode.
  */
-export async function resolveFallbackModel(
+export async function resolveFallbackSelection(
   cfg: RankerConfig,
   originalModel: string,
   fetchFn: RankingFetch,
-  signal?: AbortSignal
-): Promise<string | null> {
+  signal?: AbortSignal,
+  wantsReasoning = false
+): Promise<FallbackSelection | null> {
   const configured = (cfg.fallbackModel ?? "").trim();
   if (!cfg.fallbackUrl || !configured) return null;
-  if (configured.toLowerCase() !== "auto") return configured;
+  if (configured.toLowerCase() !== "auto") {
+    return { model: configured, supportedParameters: [] };
+  }
 
-  const key = `${cfg.fallbackUrl}|${originalModel}`;
+  const key = `${cfg.fallbackUrl}|${originalModel}|${wantsReasoning ? "reasoning" : "plain"}`;
   const cached = selectionCache.get(key);
-  if (cached && Date.now() < cached.expires) return cached.model;
+  if (cached && Date.now() < cached.expires) return cached.selection;
 
   try {
     const [models, index] = await Promise.all([
@@ -247,11 +294,28 @@ export async function resolveFallbackModel(
       loadIndex(cfg, fetchFn, signal),
     ]);
     const ranked = rankFallbackModels(models, index);
-    const selected = selectFallbackModel(originalModel, ranked, index);
+    const selected = selectFallbackCandidate(originalModel, ranked, index, wantsReasoning);
     if (!selected) return null;
-    selectionCache.set(key, { expires: Date.now() + SELECTION_TTL_MS, model: selected });
-    return selected;
+    const selection = {
+      model: selected.id,
+      supportedParameters: selected.supportedParameters,
+    };
+    selectionCache.set(key, { expires: Date.now() + SELECTION_TTL_MS, selection });
+    return selection;
   } catch {
     return null;
   }
+}
+
+/**
+ * @purpose Backward-compatible id-only wrapper around {@link resolveFallbackSelection}.
+ * @invariants Network failures never throw.
+ */
+export async function resolveFallbackModel(
+  cfg: RankerConfig,
+  originalModel: string,
+  fetchFn: RankingFetch,
+  signal?: AbortSignal
+): Promise<string | null> {
+  return (await resolveFallbackSelection(cfg, originalModel, fetchFn, signal))?.model ?? null;
 }

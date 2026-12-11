@@ -158,9 +158,16 @@ The anonymous free tier can be limited globally (a daily quota no proxy rotation
 
 With `"auto"` the plugin fetches the provider's `/models`, scores every free model with the same weights as the
 command-code gateway ([models.dev](https://models.dev) benchmarks, reasoning +20, tools +10, context up to +12),
-and picks the best candidate **at or above the original model's score** first. If nothing reaches it, an
-`auto`-routing model is preferred; only then the highest remaining candidate. A concrete model id keeps the old
-fixed behavior. Ranking fetches are cached for 6 hours; `rankingUrl` overrides the catalog.
+and picks the best candidate **at or above the original model's score** first. A candidate that advertises the
+reasoning parameters the request is using (`reasoning_effort`/`reasoning`/`thinking`) is preferred at the same
+score tier. If nothing reaches the original score, an `auto`-routing model is preferred; only then the highest
+remaining candidate. A concrete model id keeps the old fixed behavior.
+
+OpenCode encodes a model variant (e.g. `variant: "max"`) as provider-specific fields. On an auto-selected model
+the plugin adapts them to the provider's `supported_parameters`: `reasoning_effort` is kept when supported,
+translated to `reasoning.effort` when only `reasoning` is advertised, and dropped otherwise; unsupported
+`thinking`/`reasoningConfig` fields are removed. Concrete `fallbackModel` ids forward the payload verbatim
+because their capabilities are unknown. Ranking fetches are cached for 6 hours; `rankingUrl` overrides the catalog.
 
 Only chat-completion JSON requests are eligible; the model id is replaced with the selected fallback model and the request is sent **without** your proxy, client auth headers, or session identifiers. The prompt leaves for that provider, so point `fallbackUrl` at something you trust (for example a local gateway). Empty `fallbackUrl` disables the feature.
 

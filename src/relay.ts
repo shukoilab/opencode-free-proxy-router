@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { isLimitResponse, type LimitStore, parseRetryAfter } from "./limit.js";
-import { resolveFallbackModel } from "./ranker.js";
+import { resolveFallbackSelection } from "./ranker.js";
+import { adaptReasoningPayload, hasReasoningFields } from "./reasoning.js";
 
 /** Carries a request's original upstream base URL to the loopback bridge. Private; stripped before forwarding. */
 export const TARGET_HEADER = "x-fpr-target";
@@ -133,13 +134,15 @@ export function buildFallbackRequest(
   headers: IncomingMessage["headers"],
   body: Buffer,
   cfg: ProxyPolicy,
-  model?: string | null
+  model?: string | null,
+  supportedParameters: string[] = []
 ): { url: string; headers: Record<string, string>; body: string } | null {
   if (!cfg.fallbackUrl || !cfg.fallbackModel) return null;
   if (model === null) return null;
   const chat = readChatRequest(upstreamUrl, headers, body);
   if (!chat) return null;
   const chosen = model ?? cfg.fallbackModel;
+  const adapted = adaptReasoningPayload(chat.payload, supportedParameters);
 
   const accept = headers.accept;
   const fallbackHeaders: Record<string, string> = { "content-type": "application/json" };
@@ -149,7 +152,7 @@ export function buildFallbackRequest(
   return {
     url: `${cfg.fallbackUrl.replace(/\/+$/, "")}/chat/completions`,
     headers: fallbackHeaders,
-    body: JSON.stringify({ ...chat.payload, model: chosen }),
+    body: JSON.stringify({ ...adapted, model: chosen }),
   };
 }
 
@@ -371,15 +374,17 @@ export async function relay(
     if (isLimitResponse(served.status) && !store?.isFallbackBlocked()) {
       const chat = readChatRequest(upstreamUrl, req.headers, body);
       const auto = cfg.fallbackModel?.trim().toLowerCase() === "auto";
-      const selected = chat
-        ? await resolveFallbackModel(cfg, chat.model, fetchFn, abort.signal)
+      const wantsReasoning = chat ? hasReasoningFields(chat.payload) : false;
+      const selection = chat
+        ? await resolveFallbackSelection(cfg, chat.model, fetchFn, abort.signal, wantsReasoning)
         : null;
       const fallback = buildFallbackRequest(
         upstreamUrl,
         req.headers,
         body,
         cfg,
-        auto ? selected : undefined
+        auto ? (selection?.model ?? null) : undefined,
+        selection?.supportedParameters ?? []
       );
       if (fallback) {
         try {
@@ -394,7 +399,7 @@ export async function relay(
             served = res2;
             console.error(
               `[free-proxy-router] free tier limited; served the turn via fallback ${cfg.fallbackUrl}` +
-                ` (${String(selected)})`
+                ` (${String(selection?.model)})`
             );
           } else {
             await res2.body?.cancel();

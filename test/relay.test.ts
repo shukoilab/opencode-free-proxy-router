@@ -789,7 +789,12 @@ describe("relay", () => {
     };
     const models = {
       data: [
-        { id: "big/strong:free", isFree: true, context_length: 1_000_000 },
+        {
+          id: "big/strong:free",
+          isFree: true,
+          context_length: 1_000_000,
+          supported_parameters: ["reasoning"],
+        },
         { id: "kilo-auto/free", isFree: true, context_length: 256_000 },
       ],
     };
@@ -823,7 +828,7 @@ describe("relay", () => {
     await relay(
       mockReq(
         { [TARGET_HEADER]: "https://api.h/v1" },
-        '{"model":"deepseek/deepseek-v4.1-flash-free"}',
+        '{"model":"deepseek/deepseek-v4.1-flash-free","reasoning_effort":"max"}',
         "POST",
         "/chat/completions"
       ),
@@ -833,6 +838,41 @@ describe("relay", () => {
     );
     expect(rec.status).toBe(200);
     expect(fallbackBodies[0].model).toBe("big/strong:free");
+    expect(fallbackBodies[0].reasoning).toEqual({ effort: "max" });
+    expect(fallbackBodies[0].reasoning_effort).toBeUndefined();
+  });
+
+  it("surfaces the original 429 when auto ranking finds no model", async () => {
+    clearRankerCache();
+    const cfg = {
+      ...policy,
+      maxRetries: 0,
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "auto",
+      rankingUrl: "https://rank.h/models.json",
+    };
+    let fallbackCalls = 0;
+    const fetchFn: FetchFn = async (url, init) => {
+      if ((init as RequestInit & { proxy?: string }).proxy)
+        return new Response("{}", { status: 429 });
+      if (url.endsWith("/models")) return new Response("nope", { status: 503 });
+      if (url.startsWith("https://fb.h/")) fallbackCalls += 1;
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"x-free"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      cfg,
+      fetchFn
+    );
+    expect(rec.status).toBe(429);
+    expect(fallbackCalls).toBe(0);
   });
 
   it("surfaces the original 429 when the fallback answers non-2xx", async () => {

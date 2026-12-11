@@ -4,7 +4,9 @@ import {
   matchModelEntry,
   rankFallbackModels,
   resolveFallbackModel,
+  resolveFallbackSelection,
   scoreModel,
+  selectFallbackCandidate,
   selectFallbackModel,
 } from "../src/ranker.js";
 
@@ -158,6 +160,7 @@ describe("selectFallbackModel", () => {
     hasReasoning: true,
     hasTools: true,
     contextLength: 1_000_000,
+    supportedParameters: [] as string[],
   }));
 
   it("picks an equal-or-higher concrete model first", () => {
@@ -184,6 +187,40 @@ describe("selectFallbackModel", () => {
   it("returns null for an empty ranking", () => {
     expect(selectFallbackModel("x", [], index)).toBeNull();
   });
+
+  it("prefers a reasoning-capable candidate at or above the original", () => {
+    const plain = { ...ranked[0], id: "plain:free", score: 160, supportedParameters: ["tools"] };
+    const capable = {
+      ...ranked[0],
+      id: "capable:free",
+      score: 140,
+      supportedParameters: ["reasoning"],
+    };
+    expect(
+      selectFallbackCandidate("deepseek/deepseek-v4.1-flash-free", [plain, capable], index, true)
+        ?.id
+    ).toBe("capable:free");
+    expect(
+      selectFallbackCandidate("deepseek/deepseek-v4.1-flash-free", [plain, capable], index)?.id
+    ).toBe("plain:free");
+  });
+
+  it("prefers a lower reasoning-capable candidate when no auto exists", () => {
+    const weak = { ...ranked[0], id: "weak:free", score: 10, supportedParameters: [] };
+    const capable = {
+      ...ranked[0],
+      id: "capable:free",
+      score: 5,
+      supportedParameters: ["reasoning_effort"],
+    };
+    expect(
+      selectFallbackCandidate("deepseek/deepseek-v4.1-flash-free", [weak, capable], index, true)?.id
+    ).toBe("capable:free");
+  });
+
+  it("returns null from the candidate selector for an empty ranking", () => {
+    expect(selectFallbackCandidate("x", [], index)).toBeNull();
+  });
 });
 
 describe("resolveFallbackModel", () => {
@@ -196,7 +233,12 @@ describe("resolveFallbackModel", () => {
     data: [
       { id: "paid/model", isFree: false, context_length: 1_000_000 },
       { id: "kilo-auto/free", isFree: true, context_length: 256_000 },
-      { id: "big/strong:free", isFree: true, context_length: 1_000_000 },
+      {
+        id: "big/strong:free",
+        isFree: true,
+        context_length: 1_000_000,
+        supported_parameters: ["reasoning"],
+      },
       { id: "weak:free", isFree: true, context_length: 8192 },
     ],
   };
@@ -207,6 +249,30 @@ describe("resolveFallbackModel", () => {
       resolveFallbackModel({ ...cfg, fallbackModel: "fixed/model" }, "m", fetchFn as never)
     ).resolves.toBe("fixed/model");
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("returns concrete selection metadata with unknown support", async () => {
+    const selection = await resolveFallbackSelection(
+      { ...cfg, fallbackModel: "fixed/model" },
+      "m",
+      vi.fn() as never
+    );
+    expect(selection).toEqual({ model: "fixed/model", supportedParameters: [] });
+  });
+
+  it("returns the auto-selected model with its supported parameters", async () => {
+    const fetchFn = vi.fn(async (url: string) => {
+      if (url.endsWith("/models")) return new Response(JSON.stringify(models));
+      return new Response(JSON.stringify(index));
+    });
+    const selection = await resolveFallbackSelection(
+      cfg,
+      "deepseek/deepseek-v4.1-flash-free",
+      fetchFn as never,
+      undefined,
+      true
+    );
+    expect(selection).toEqual({ model: "big/strong:free", supportedParameters: ["reasoning"] });
   });
 
   it("returns null without a fallback URL or model", async () => {
