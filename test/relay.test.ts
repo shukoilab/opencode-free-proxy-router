@@ -718,7 +718,35 @@ describe("relay", () => {
     expect(rec.status).toBe(429);
     expect(seen).toEqual(["http://p1:1", "https://fb.h/v1/chat/completions", "http://p2:2"]);
     expect(limits).toHaveLength(2); // first proxy pass + the post-fallback pass
+    expect(store.isFallbackBlocked()).toBe(false); // bare 429: retry fallback next turn
+  });
+
+  it("blocks the fallback only when the response carries retry-after", async () => {
+    const cfg = {
+      ...policy,
+      maxRetries: 0,
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "m",
+    };
+    const store = createLimitStore("", () => 0);
+    store.lock(60_000, 0);
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) {
+        return new Response("{}", { status: 429, headers: { "retry-after": "120" } });
+      }
+      return new Response("{}", { status: 429 });
+    };
+    const { res } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      cfg,
+      fetchFn,
+      undefined,
+      store
+    );
     expect(store.isFallbackBlocked()).toBe(true);
+    expect(store.fallbackBlockedUntil()).toBe(120_000);
   });
 
   it("skips the fallback while it is in cooldown", async () => {

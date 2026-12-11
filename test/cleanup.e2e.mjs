@@ -5,7 +5,7 @@
  * Run: bun test/cleanup.e2e.mjs
  */
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -61,15 +61,26 @@ db.query("insert into session_inbox values (?, ?, ?)").run(
 );
 db.close();
 
+const lockPath = join(dir, "free-proxy-router.lock");
+writeFileSync(
+  lockPath,
+  JSON.stringify({ resetAt: 99999, proxyIndex: 1, fallbackBlockedUntil: 999999 })
+);
+
 const run = Bun.spawnSync(["bun", "scripts/clean-limit.ts", dbPath], {
   cwd: root,
   stdout: "pipe",
   stderr: "pipe",
+  env: { ...process.env, OPENCODE_FREE_LOCK: lockPath },
 });
 const stdout = new TextDecoder().decode(run.stdout);
 assert("clean-limit exits 0", run.exitCode === 0, stdout.trim());
 assert("reports the cleared row", /cleared=2/.test(stdout));
 assert("reports the idle reset", /idle_reset=1/.test(stdout));
+assert("reports the fallback cooldown clear", /fallback cooldown cleared/.test(stdout));
+const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+assert("fallback cooldown removed", lock.fallbackBlockedUntil === null, JSON.stringify(lock));
+assert("proxy cursor preserved", lock.proxyIndex === 1, JSON.stringify(lock));
 
 const check = new Database(dbPath, { readonly: true });
 const remaining = check

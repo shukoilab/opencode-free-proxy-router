@@ -10,7 +10,14 @@
  * message rows are deleted, only the limit error payload and the idle outcome are cleared.
  */
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -178,6 +185,35 @@ function cleanDatabase(dbPath: string, dryRun: boolean): Result {
   }
 }
 
+/**
+ * @purpose Clear a stale fallback cooldown in the plugin lock file.
+ * @rationale `clean-limit` fixes the DB, but the plugin's own lock can keep skipping the fallback for a guessed
+ * window; that is why repeated clean+continue stayed broken. Only `fallbackBlockedUntil` is cleared; the
+ * upstream reset and proxy cursor are preserved.
+ * @returns The lock path and backup path when a cooldown was cleared, or null when there was nothing to do.
+ * @invariants Reads the lock defensively; a missing/corrupt lock is ignored.
+ */
+function resetLockFallback(dryRun: boolean): { path: string; backup: string } | null {
+  const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  const path =
+    process.env.OPENCODE_FREE_LOCK || join(configDir, "opencode", "free-proxy-router.lock");
+  if (!existsSync(path)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as {
+      fallbackBlockedUntil?: number | null;
+    };
+    if (raw.fallbackBlockedUntil == null) return null;
+    if (dryRun) return { path, backup: "(dry-run)" };
+    const backup = `${path}.bak-${Date.now()}`;
+    copyFileSync(path, backup);
+    raw.fallbackBlockedUntil = null;
+    writeFileSync(path, `${JSON.stringify(raw)}\n`, "utf8");
+    return { path, backup };
+  } catch {
+    return null;
+  }
+}
+
 const argv = process.argv.slice(2);
 const dryRun = argv.includes("--dry-run");
 const paths = discoverDatabases(argv.filter((arg) => !arg.startsWith("--")));
@@ -197,4 +233,12 @@ for (const path of paths) {
     console.error(`[clean-limit] ${path}: ${String(err)}`);
     process.exitCode = 1;
   }
+}
+
+const lock = resetLockFallback(dryRun);
+if (lock) {
+  console.log(
+    `[clean-limit] fallback cooldown cleared: ${lock.path}` +
+      (dryRun ? " (dry-run)" : ` backup=${lock.backup}`)
+  );
 }

@@ -21,9 +21,6 @@ export interface LimitLock {
 /** Fallback lock duration when the upstream gives no usable `retry-after` (24h). */
 export const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** Default fallback-provider block when it answers without a usable `retry-after` (5m). */
-export const DEFAULT_FALLBACK_TTL_MS = 5 * 60 * 1000;
-
 /** File holding the lock next to the plugin's config (git-ignored runtime artifact). */
 export const LOCK_FILE_NAME = "free-proxy-router.lock";
 
@@ -90,8 +87,8 @@ export interface LimitStore {
   isFallbackBlocked(): boolean;
   /** Epoch ms until which the fallback is blocked, or null. */
   fallbackBlockedUntil(): number | null;
-  /** Block the fallback provider for `retryAfterMs` (or the default fallback TTL); returns the epoch ms. */
-  blockFallback(retryAfterMs?: number | null): number;
+  /** Block the fallback provider for `retryAfterMs` when positive; null/0 leaves it retryable next turn. */
+  blockFallback(retryAfterMs?: number | null): number | null;
   /** Snapshot of the persisted lock. */
   snapshot(): LimitLock;
   /** Path of the backing file ("" for a memory-only store). */
@@ -186,7 +183,10 @@ export function createLimitStore(path: string = "", now: () => number = Date.now
       state.fallbackBlockedUntil !== null && now() < state.fallbackBlockedUntil,
     fallbackBlockedUntil: () => state.fallbackBlockedUntil,
     blockFallback: (retryAfterMs?: number | null) => {
-      state.fallbackBlockedUntil = now() + Math.max(1, retryAfterMs ?? DEFAULT_FALLBACK_TTL_MS);
+      // A 429 without `retry-after` is often transient; blocking for a guessed window is what kept
+      // "Continue" failing after clean-limit. Only a real reset header earns a cooldown.
+      state.fallbackBlockedUntil =
+        typeof retryAfterMs === "number" && retryAfterMs > 0 ? now() + retryAfterMs : null;
       writeLock(path, state);
       return state.fallbackBlockedUntil;
     },

@@ -117,7 +117,7 @@ direct 429 → lock → proxy[proxyIndex] → next pool entry → fallback
                                                     └─ fallback 429 → block fallback → next proxy entry
 ```
 
-A fallback `429` sets `fallbackBlockedUntil` from its `retry-after` (5 minutes when absent) and the plugin retries the proxy path from the next entry. While the fallback is in cooldown it is skipped, so a limited fallback does not cost a request on every turn. The original `429` is surfaced only when the proxies and the fallback are all exhausted.
+A fallback `429` sets `fallbackBlockedUntil` from its `retry-after` only when the header is present; a bare `429` leaves the fallback retryable next turn instead of guessing a cooldown. While a real cooldown is active the fallback is skipped, and the hunt resumes at the next proxy entry. The original `429` is surfaced only when the proxies and the fallback are all exhausted.
 
 ### Clearing the stale free-limit banner
 

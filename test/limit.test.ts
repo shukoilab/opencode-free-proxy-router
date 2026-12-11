@@ -138,7 +138,7 @@ describe("createLimitStore (in-memory)", () => {
     expect(s.isFallbackBlocked()).toBe(false);
   });
 
-  it("uses the default fallback TTL and ignores an invalid proxy index", () => {
+  it("only blocks the fallback when a positive reset is given", () => {
     const s = createLimitStore("", () => 0);
     expect(s.proxyIndex()).toBe(0); // unlocked
     s.lock(10_000, 0);
@@ -146,8 +146,12 @@ describe("createLimitStore (in-memory)", () => {
     expect(s.proxyIndex()).toBe(0);
     s.setProxyIndex(-2);
     expect(s.proxyIndex()).toBe(0);
-    expect(s.blockFallback()).toBe(5 * 60 * 1000);
-    expect(s.blockFallback(0)).toBe(1); // clamps to at least 1ms
+    expect(s.blockFallback()).toBeNull();
+    expect(s.isFallbackBlocked()).toBe(false);
+    expect(s.blockFallback(0)).toBeNull();
+    expect(s.isFallbackBlocked()).toBe(false);
+    expect(s.blockFallback(1000)).toBe(1000);
+    expect(s.isFallbackBlocked()).toBe(true);
   });
 });
 
