@@ -1,3 +1,10 @@
+## [1.6.2](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.6.1...v1.6.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **lock:** stop a guessed fallback cooldown from blocking Continue ([070b7ae](https://github.com/shukoilab/opencode-free-proxy-router/commit/070b7ae8e83656a43d668c96ff8d6c88bbbaa8f3))
+
 ## [1.6.1](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.6.0...v1.6.1) (2026-12-11)
 
 
