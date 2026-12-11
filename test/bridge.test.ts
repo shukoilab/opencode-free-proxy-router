@@ -11,6 +11,7 @@ const cfg: Config = {
   fallbackUrl: "",
   fallbackModel: "",
   fallbackApiKey: "",
+  rankingUrl: "",
 };
 
 describe("formatBaseURL", () => {

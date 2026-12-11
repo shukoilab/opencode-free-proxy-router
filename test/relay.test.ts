@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLimitStore } from "../src/limit.js";
+import { clearRankerCache } from "../src/ranker.js";
 import {
   backoff,
   buildFallbackRequest,
@@ -526,6 +527,12 @@ describe("buildFallbackRequest", () => {
     expect(buildFallbackRequest("https://u/chat/completions", {}, body({}), cfg)).toBeNull();
   });
 
+  it("returns null when auto-selection found no model", () => {
+    expect(
+      buildFallbackRequest("https://u/chat/completions", {}, body({ model: "x" }), fb, null)
+    ).toBeNull();
+  });
+
   it("returns null for a non-chat-completions URL", () => {
     expect(buildFallbackRequest("https://u/v1/models", {}, body({}), fb)).toBeNull();
   });
@@ -740,6 +747,63 @@ describe("relay", () => {
     );
     expect(rec.status).toBe(429);
     expect(fallbackCalls).toBe(0);
+  });
+
+  it("ranks the provider's free models when fallbackModel is auto", async () => {
+    clearRankerCache();
+    const cfg = {
+      ...policy,
+      maxRetries: 0,
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "auto",
+      rankingUrl: "https://rank.h/models.json",
+    };
+    const models = {
+      data: [
+        { id: "big/strong:free", isFree: true, context_length: 1_000_000 },
+        { id: "kilo-auto/free", isFree: true, context_length: 256_000 },
+      ],
+    };
+    const ranking = {
+      "deepseek/deepseek-v4.1-flash": {
+        reasoning: true,
+        tool_call: true,
+        limit: { context: 1_000_000 },
+        benchmarks: [{ score: 90.9 }, { score: 65.6 }, { score: 36.8 }],
+      },
+      "big/strong": {
+        reasoning: true,
+        tool_call: true,
+        limit: { context: 1_000_000 },
+        benchmarks: [{ score: 1200 }, { score: 1200 }],
+      },
+    };
+    const fallbackBodies: Array<Record<string, unknown>> = [];
+    const fetchFn: FetchFn = async (url, init) => {
+      const proxy = (init as RequestInit & { proxy?: string }).proxy;
+      if (proxy) return new Response("{}", { status: 429 });
+      if (url.endsWith("/models")) return new Response(JSON.stringify(models));
+      if (url.startsWith("https://rank.h/")) return new Response(JSON.stringify(ranking));
+      if (url.startsWith("https://fb.h/")) {
+        fallbackBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return new Response("ok", { status: 200 });
+      }
+      return new Response("{}", { status: 500 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"deepseek/deepseek-v4.1-flash-free"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      cfg,
+      fetchFn
+    );
+    expect(rec.status).toBe(200);
+    expect(fallbackBodies[0].model).toBe("big/strong:free");
   });
 
   it("surfaces the original 429 when the fallback answers non-2xx", async () => {

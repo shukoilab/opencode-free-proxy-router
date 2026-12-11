@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { isLimitResponse, type LimitStore, parseRetryAfter } from "./limit.js";
+import { resolveFallbackModel } from "./ranker.js";
 
 /** Carries a request's original upstream base URL to the loopback bridge. Private; stripped before forwarding. */
 export const TARGET_HEADER = "x-fpr-target";
@@ -47,6 +48,8 @@ export interface ProxyPolicy {
   fallbackModel?: string;
   /** Optional bearer token for the fallback provider. */
   fallbackApiKey?: string;
+  /** Benchmark catalog for `fallbackModel: "auto"`. */
+  rankingUrl?: string;
 }
 
 /**
@@ -76,24 +79,16 @@ export function renderProxyUrl(raw: string): string {
 }
 
 /**
- * @purpose Build the one-shot fallback request used when the free upstream is rate-limited.
- * @rationale The anonymous free tier can be exhausted upstream (a global daily limit no proxy can lift); a
- * configured OpenAI-compatible fallback keeps the session alive by re-issuing the same chat request with the
- * fallback model. Only chat-completion JSON bodies are eligible, so unrelated traffic is never redirected.
- * @param upstreamUrl The resolved upstream URL the original request was sent to.
- * @param headers Inbound headers, used for `content-encoding` and `accept` only.
- * @param body Raw inbound body (may be gzip-encoded).
- * @returns The fallback request, or null when fallback is disabled, the URL is not a chat completion, or the
- * body is not a JSON object.
- * @invariants Never mutates the caller's body; the returned headers carry no client auth or session identifiers.
+ * @purpose Parse an eligible chat-completion request body into its payload and model id.
+ * @rationale The fallback ranker needs the original model id; the request builder needs the payload.
+ * @returns The parsed payload and model id, or null when the URL/body is not an eligible JSON chat request.
+ * @invariants Never mutates the caller's body; gzip is decompressed for parsing only.
  */
-export function buildFallbackRequest(
+export function readChatRequest(
   upstreamUrl: string,
   headers: IncomingMessage["headers"],
-  body: Buffer,
-  cfg: ProxyPolicy
-): { url: string; headers: Record<string, string>; body: string } | null {
-  if (!cfg.fallbackUrl || !cfg.fallbackModel) return null;
+  body: Buffer
+): { payload: Record<string, unknown>; model: string } | null {
   if (!/\/chat\/completions\/?$/.test(upstreamUrl.split("?")[0])) return null;
   if (!body.length) return null;
 
@@ -112,6 +107,39 @@ export function buildFallbackRequest(
     return null;
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const model = (payload as { model?: unknown }).model;
+  return {
+    payload: payload as Record<string, unknown>,
+    model: typeof model === "string" ? model : "",
+  };
+}
+
+/**
+ * @purpose Build the one-shot fallback request used when the free upstream is rate-limited.
+ * @rationale The anonymous free tier can be exhausted upstream (a global daily limit no proxy can lift); a
+ * configured OpenAI-compatible fallback keeps the session alive by re-issuing the same chat request with the
+ * fallback model. Only chat-completion JSON bodies are eligible, so unrelated traffic is never redirected.
+ * @param upstreamUrl The resolved upstream URL the original request was sent to.
+ * @param headers Inbound headers, used for `content-encoding` and `accept` only.
+ * @param body Raw inbound body (may be gzip-encoded).
+ * @param cfg Proxy/fallback policy.
+ * @param model Resolved fallback model; `null` disables this attempt, `undefined` uses `cfg.fallbackModel`.
+ * @returns The fallback request, or null when fallback is disabled, the URL is not a chat completion, or the
+ * body is not a JSON object.
+ * @invariants Never mutates the caller's body; the returned headers carry no client auth or session identifiers.
+ */
+export function buildFallbackRequest(
+  upstreamUrl: string,
+  headers: IncomingMessage["headers"],
+  body: Buffer,
+  cfg: ProxyPolicy,
+  model?: string | null
+): { url: string; headers: Record<string, string>; body: string } | null {
+  if (!cfg.fallbackUrl || !cfg.fallbackModel) return null;
+  if (model === null) return null;
+  const chat = readChatRequest(upstreamUrl, headers, body);
+  if (!chat) return null;
+  const chosen = model ?? cfg.fallbackModel;
 
   const accept = headers.accept;
   const fallbackHeaders: Record<string, string> = { "content-type": "application/json" };
@@ -121,7 +149,7 @@ export function buildFallbackRequest(
   return {
     url: `${cfg.fallbackUrl.replace(/\/+$/, "")}/chat/completions`,
     headers: fallbackHeaders,
-    body: JSON.stringify({ ...(payload as Record<string, unknown>), model: cfg.fallbackModel }),
+    body: JSON.stringify({ ...chat.payload, model: chosen }),
   };
 }
 
@@ -341,7 +369,18 @@ export async function relay(
     // limited is blocked for its reset and the hunt moves on to the next proxy entry (that is the "same"
     // direct -> lock -> proxy -> fallback -> next proxy state machine).
     if (isLimitResponse(served.status) && !store?.isFallbackBlocked()) {
-      const fallback = buildFallbackRequest(upstreamUrl, req.headers, body, cfg);
+      const chat = readChatRequest(upstreamUrl, req.headers, body);
+      const auto = cfg.fallbackModel?.trim().toLowerCase() === "auto";
+      const selected = chat
+        ? await resolveFallbackModel(cfg, chat.model, fetchFn, abort.signal)
+        : null;
+      const fallback = buildFallbackRequest(
+        upstreamUrl,
+        req.headers,
+        body,
+        cfg,
+        auto ? selected : undefined
+      );
       if (fallback) {
         try {
           const res2 = await fetchFn(fallback.url, {

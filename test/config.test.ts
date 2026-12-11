@@ -123,6 +123,7 @@ describe("loadConfigFrom", () => {
       fallbackUrl: "",
       fallbackModel: "",
       fallbackApiKey: "",
+      rankingUrl: "https://models.dev/models.json?type=all",
     });
   });
 
@@ -140,6 +141,7 @@ describe("loadConfigFrom", () => {
       fallbackUrl: "",
       fallbackModel: "",
       fallbackApiKey: "",
+      rankingUrl: "https://models.dev/models.json?type=all",
     });
   });
 
@@ -162,6 +164,7 @@ describe("loadConfigFrom", () => {
       fallbackUrl: "",
       fallbackModel: "",
       fallbackApiKey: "",
+      rankingUrl: "https://models.dev/models.json?type=all",
     });
   });
 
@@ -239,7 +242,21 @@ describe("loadConfigFrom", () => {
         { httpProxy: "http://h:1", fallbackUrl: "ftp://fb:21", fallbackModel: "m" },
         {}
       )
-    ).toThrow(/fallback scheme must be/);
+    ).toThrow(/fallbackUrl scheme must be/);
+  });
+
+  it("reads and validates the ranking catalog URL", () => {
+    expect(
+      loadConfigFrom({ httpProxy: "http://h:1" }, { OPENCODE_FREE_RANKING_URL: "https://rank.h/x" })
+        .rankingUrl
+    ).toBe("https://rank.h/x");
+    expect(
+      loadConfigFrom({ httpProxy: "http://h:1", rankingUrl: "https://rank.h/file.json" }, {})
+        .rankingUrl
+    ).toBe("https://rank.h/file.json");
+    expect(() => loadConfigFrom({ httpProxy: "http://h:1", rankingUrl: "nope" }, {})).toThrow(
+      /rankingUrl is not a valid URL/
+    );
   });
 
   it("requires a fallback model when a fallback URL is set", () => {

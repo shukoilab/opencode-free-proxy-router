@@ -70,8 +70,9 @@ These match opencode's own config dir on each platform. Fill in `httpProxy` and 
 | `backoffMs`    | `OPENCODE_FREE_BACKOFF_MS`     | `1000`  | Base delay for transport-error backoff (ms).      |
 | `maxBackoffMs` | `OPENCODE_FREE_MAX_BACKOFF_MS` | `15000` | Cap for transport-error backoff (ms).             |
 | `fallbackUrl`  | `OPENCODE_FREE_FALLBACK_URL`   | —       | OpenAI-compatible base URL used when the free tier is exhausted. Empty disables fallback. |
-| `fallbackModel`| `OPENCODE_FREE_FALLBACK_MODEL` | —       | Model id sent to the fallback. Required when `fallbackUrl` is set. |
+| `fallbackModel`| `OPENCODE_FREE_FALLBACK_MODEL` | —       | Model id sent to the fallback; `"auto"` ranks the provider's free models. Required when `fallbackUrl` is set. |
 | `fallbackApiKey`| `OPENCODE_FREE_FALLBACK_API_KEY` | —     | Optional bearer token for the fallback.           |
+| `rankingUrl`   | `OPENCODE_FREE_RANKING_URL`    | models.dev | Benchmark catalog used by the automatic fallback ranker. |
 
 Rate-limited responses are retried **immediately on a fresh connection** (a new exit IP needs no waiting); only transport errors use exponential backoff. Each attempt sends `connection: close` and disables keep-alive, so the proxy opens a **new connection — hence a new rotated exit IP — for every attempt** instead of reusing a pooled one.
 
@@ -137,11 +138,17 @@ The anonymous free tier can be limited globally (a daily quota no proxy rotation
 ```json
 {
   "fallbackUrl": "https://api.kilo.ai/api/gateway",
-  "fallbackModel": "kilo-auto/free"
+  "fallbackModel": "auto"
 }
 ```
 
-Only chat-completion JSON requests are eligible; the model id is replaced with `fallbackModel` and the request is sent **without** your proxy, client auth headers, or session identifiers. The prompt leaves for that provider, so point `fallbackUrl` at something you trust (for example a local gateway). Empty `fallbackUrl` disables the feature.
+With `"auto"` the plugin fetches the provider's `/models`, scores every free model with the same weights as the
+command-code gateway ([models.dev](https://models.dev) benchmarks, reasoning +20, tools +10, context up to +12),
+and picks the best candidate **at or above the original model's score** first. If nothing reaches it, an
+`auto`-routing model is preferred; only then the highest remaining candidate. A concrete model id keeps the old
+fixed behavior. Ranking fetches are cached for 6 hours; `rankingUrl` overrides the catalog.
+
+Only chat-completion JSON requests are eligible; the model id is replaced with the selected fallback model and the request is sent **without** your proxy, client auth headers, or session identifiers. The prompt leaves for that provider, so point `fallbackUrl` at something you trust (for example a local gateway). Empty `fallbackUrl` disables the feature.
 
 ## How it works
 

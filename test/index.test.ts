@@ -182,6 +182,7 @@ describe("activate", () => {
         fallbackUrl: "",
         fallbackModel: "",
         fallbackApiKey: "",
+        rankingUrl: "",
       },
       storeAt(0, false)
     );

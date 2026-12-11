@@ -15,10 +15,12 @@ export interface Config {
   maxBackoffMs: number;
   /** OpenAI-compatible base URL used when the free upstream is rate-limited; empty disables fallback. */
   fallbackUrl: string;
-  /** Model id sent to the fallback base URL; required when fallbackUrl is set. */
+  /** Model id sent to the fallback base URL; required when fallbackUrl is set. "auto" ranks the provider's free models. */
   fallbackModel: string;
   /** Optional bearer token for the fallback provider. */
   fallbackApiKey: string;
+  /** Benchmark catalog used to rank fallback models when fallbackModel is "auto". */
+  rankingUrl: string;
 }
 
 /** The raw shape read from the config file (all optional; env overrides win). */
@@ -31,7 +33,11 @@ export interface ConfigFile {
   fallbackUrl?: string;
   fallbackModel?: string;
   fallbackApiKey?: string;
+  rankingUrl?: string;
 }
+
+/** models.dev benchmark catalog used by the automatic fallback ranker. */
+export const DEFAULT_RANKING_URL = "https://models.dev/models.json?type=all";
 
 /**
  * @purpose Inputs that determine where config lives — injected so resolution is testable across platforms.
@@ -116,25 +122,30 @@ export function requireProxyUrl(raw: string): string {
  * @throws Error when the value is set but not an http(s) URL, or when no fallback model accompanies it.
  * @invariants Empty input always returns ""; a non-empty result is always a usable http(s) base URL.
  */
-function optionalFallbackUrl(raw: string, model: string): string {
+function optionalHttpUrl(raw: string, label: string): string {
   if (!raw) return "";
   let parsed: URL;
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`[free-proxy-router] FATAL: fallbackUrl is not a valid URL: ${raw}`);
+    throw new Error(`[free-proxy-router] FATAL: ${label} is not a valid URL: ${raw}`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(
-      `[free-proxy-router] FATAL: fallback scheme must be http:// or https:// (found ${parsed.protocol}).`
+      `[free-proxy-router] FATAL: ${label} scheme must be http:// or https:// (found ${parsed.protocol}).`
     );
   }
-  if (!model) {
+  return raw;
+}
+
+function optionalFallbackUrl(raw: string, model: string): string {
+  const url = optionalHttpUrl(raw, "fallbackUrl");
+  if (url && !model) {
     throw new Error(
       "[free-proxy-router] FATAL: fallbackModel is required when fallbackUrl is set."
     );
   }
-  return raw;
+  return url;
 }
 
 /**
@@ -251,6 +262,11 @@ export function loadConfigFrom(file: ConfigFile, env: NodeJS.ProcessEnv): Config
     ),
     fallbackModel,
     fallbackApiKey: String(env.OPENCODE_FREE_FALLBACK_API_KEY ?? file.fallbackApiKey ?? "").trim(),
+    rankingUrl:
+      optionalHttpUrl(
+        String(env.OPENCODE_FREE_RANKING_URL ?? file.rankingUrl ?? "").trim(),
+        "rankingUrl"
+      ) || DEFAULT_RANKING_URL,
   };
 }
 
