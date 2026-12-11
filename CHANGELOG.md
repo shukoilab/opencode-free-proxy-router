@@ -1,3 +1,10 @@
+## [1.7.1](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.7.0...v1.7.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **lock:** record a 30s fallback cooldown for bare 429s ([7294e4d](https://github.com/shukoilab/opencode-free-proxy-router/commit/7294e4d010243f05209942da35d9200d2ba25bf1))
+
 # [1.7.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.6.2...v1.7.0) (2026-12-11)
 
 
