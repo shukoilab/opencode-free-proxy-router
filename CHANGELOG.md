@@ -1,3 +1,10 @@
+# [1.7.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.6.2...v1.7.0) (2026-12-11)
+
+
+### Features
+
+* **commands:** add /fpr-* opencode slash commands ([23a50d9](https://github.com/shukoilab/opencode-free-proxy-router/commit/23a50d939893fbbc325f4bb21388a73edb94c787))
+
 ## [1.6.2](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.6.1...v1.6.2) (2026-12-11)
 
 
