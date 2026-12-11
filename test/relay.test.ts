@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   backoff,
+  buildFallbackRequest,
   type FetchFn,
   forwardableHeaders,
   proxyFetch,
@@ -157,6 +159,19 @@ describe("proxyFetch", () => {
     expect(proxies[0]).not.toBe(proxies[1]);
   });
 
+  it("returns immediately on 429 when a fallback is configured (no proxy retry burn)", async () => {
+    const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" },
+      new AbortController().signal,
+      fn
+    );
+    expect(r.status).toBe(429);
+    expect(calls).toHaveLength(1);
+  });
+
   it("retries a 429 immediately (no backoff) and succeeds", async () => {
     const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
     const r = await proxyFetch(
@@ -303,12 +318,17 @@ describe("proxyFetch", () => {
 // ---- helpers to drive `relay` with mock req/res ----
 
 /** Build a minimal IncomingMessage that emits the body via `data`/`end` events like a real stream. */
-function mockReq(headers: Record<string, string | undefined>, body = "", method = "POST") {
+function mockReq(
+  headers: Record<string, string | undefined>,
+  body = "",
+  method = "POST",
+  url = "/chat"
+) {
   const chunks = body ? [Buffer.from(body)] : [];
   return {
     headers,
     method,
-    url: "/chat",
+    url,
     on(event: string, cb: (arg?: unknown) => void) {
       if (event === "data") queueMicrotask(() => chunks.forEach((c) => void cb(c)));
       if (event === "end") queueMicrotask(() => cb());
@@ -388,6 +408,90 @@ describe("readBody", () => {
   });
 });
 
+describe("buildFallbackRequest", () => {
+  const fb = { ...policy, fallbackUrl: "https://fb.h/v1/", fallbackModel: "fb/model:free" };
+  const body = (o: unknown) => Buffer.from(JSON.stringify(o));
+
+  it("returns null when fallback is disabled", () => {
+    expect(buildFallbackRequest("https://u/chat/completions", {}, body({}), policy)).toBeNull();
+  });
+
+  it("returns null when the model is missing", () => {
+    const cfg = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "" };
+    expect(buildFallbackRequest("https://u/chat/completions", {}, body({}), cfg)).toBeNull();
+  });
+
+  it("returns null for a non-chat-completions URL", () => {
+    expect(buildFallbackRequest("https://u/v1/models", {}, body({}), fb)).toBeNull();
+  });
+
+  it("returns null for an empty body", () => {
+    expect(buildFallbackRequest("https://u/chat/completions", {}, Buffer.alloc(0), fb)).toBeNull();
+  });
+
+  it("returns null when the body is not JSON", () => {
+    expect(
+      buildFallbackRequest("https://u/chat/completions", {}, Buffer.from("not-json"), fb)
+    ).toBeNull();
+  });
+
+  it("returns null when the JSON body is an array", () => {
+    expect(buildFallbackRequest("https://u/chat/completions", {}, body([1, 2]), fb)).toBeNull();
+  });
+
+  it("returns null when a gzip body cannot be inflated", () => {
+    expect(
+      buildFallbackRequest(
+        "https://u/chat/completions",
+        { "content-encoding": "gzip" },
+        Buffer.from("broken"),
+        fb
+      )
+    ).toBeNull();
+  });
+
+  it("rewrites the model, keeps accept, and joins a trailing slash", () => {
+    const out = buildFallbackRequest(
+      "https://u/chat/completions?x=1",
+      {
+        accept: "text/event-stream",
+        authorization: "Bearer secret",
+        "x-opencode-session": "ses_x",
+      },
+      body({ model: "old", messages: [] }),
+      fb
+    );
+    expect(out?.url).toBe("https://fb.h/v1/chat/completions");
+    expect(JSON.parse(out?.body ?? "{}")).toEqual({ model: "fb/model:free", messages: [] });
+    expect(out?.headers).toEqual({
+      "content-type": "application/json",
+      accept: "text/event-stream",
+    });
+  });
+
+  it("joins an array-valued accept header", () => {
+    const out = buildFallbackRequest(
+      "https://u/chat/completions",
+      { accept: ["text/event-stream", "application/json"] as unknown as string },
+      body({ model: "old" }),
+      fb
+    );
+    expect(out?.headers.accept).toBe("text/event-stream, application/json");
+  });
+
+  it("inflates a gzip body and adds the fallback bearer token", () => {
+    const gz = gzipSync(Buffer.from(JSON.stringify({ model: "old" })));
+    const out = buildFallbackRequest(
+      "https://u/chat/completions",
+      { "content-encoding": "gzip" },
+      gz,
+      { ...fb, fallbackApiKey: "fb-key" }
+    );
+    expect(JSON.parse(out?.body ?? "{}").model).toBe("fb/model:free");
+    expect(out?.headers.authorization).toBe("Bearer fb-key");
+  });
+});
+
 describe("relay", () => {
   it("returns 502 proxy_no_target when the target header is missing", async () => {
     const { res, rec } = mockRes();
@@ -445,6 +549,124 @@ describe("relay", () => {
     const { res } = mockRes();
     await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}'), res, policy, fetchFn);
     expect(seen[0]).toBe('{"a":1}');
+  });
+
+  it("serves the turn via the configured fallback when the proxy path is limited", async () => {
+    const fb = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "fb/model:free" };
+    const seen: Array<{ url: string; body?: string }> = [];
+    const fetchFn: FetchFn = async (url, init) => {
+      seen.push({ url, body: init.body as string | undefined });
+      if (url.startsWith("https://fb.h/")) return new Response("fallback-ok", { status: 200 });
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"old"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      fb,
+      fetchFn
+    );
+    expect(rec.status).toBe(200);
+    expect(rec.body).toBe("fallback-ok");
+    expect(seen[1].url).toBe("https://fb.h/v1/chat/completions");
+    expect(JSON.parse(seen[1].body ?? "{}").model).toBe("fb/model:free");
+  });
+
+  it("surfaces the original 429 when the fallback answers non-2xx", async () => {
+    const fb = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" };
+    const fetchFn: FetchFn = async (url) =>
+      url.startsWith("https://fb.h/")
+        ? new Response("nope", { status: 503 })
+        : new Response("{}", { status: 429 });
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      fb,
+      fetchFn
+    );
+    expect(rec.status).toBe(429);
+  });
+
+  it("surfaces the original 429 when the fallback request throws", async () => {
+    const fb = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" };
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) throw new Error("fallback-down");
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      fb,
+      fetchFn
+    );
+    expect(rec.status).toBe(429);
+  });
+
+  it("does not fall back for a non-chat-completions limit response", async () => {
+    const fb = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" };
+    let calls = 0;
+    const fetchFn: FetchFn = async () => {
+      calls++;
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}'), res, fb, fetchFn);
+    expect(rec.status).toBe(429);
+    expect(calls).toBe(1);
+  });
+
+  it("returns silently when the client disconnects during the fallback", async () => {
+    const fb = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" };
+    let closeCb: (() => void) | undefined;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) {
+        closeCb?.(); // client disconnects while the fallback is in flight
+        throw new Error("aborted");
+      }
+      return new Response("{}", { status: 429 });
+    };
+    const rec = { status: 0, headersSent: false, body: "", ended: false };
+    const res = {
+      get headersSent() {
+        return rec.headersSent;
+      },
+      get writableEnded() {
+        return rec.ended;
+      },
+      writeHead(s: number) {
+        rec.status = s;
+        rec.headersSent = true;
+        return res;
+      },
+      write() {
+        return true;
+      },
+      end() {
+        rec.ended = true;
+        return res;
+      },
+      on(event: string, cb: () => void) {
+        if (event === "close") closeCb = cb;
+        return res;
+      },
+      off() {
+        return res;
+      },
+    } as unknown as ServerResponse;
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      fb,
+      fetchFn
+    );
+    expect(rec.status).toBe(0); // nothing written after the client left
   });
 
   it("notifies onLimit with the parsed retry-after on a proxy-path 429", async () => {

@@ -119,6 +119,9 @@ describe("loadConfigFrom", () => {
       maxRetries: 8,
       backoffMs: 1000,
       maxBackoffMs: 15000,
+      fallbackUrl: "",
+      fallbackModel: "",
+      fallbackApiKey: "",
     });
   });
 
@@ -132,6 +135,9 @@ describe("loadConfigFrom", () => {
       maxRetries: 3,
       backoffMs: 10,
       maxBackoffMs: 20,
+      fallbackUrl: "",
+      fallbackModel: "",
+      fallbackApiKey: "",
     });
   });
 
@@ -150,7 +156,68 @@ describe("loadConfigFrom", () => {
       maxRetries: 7,
       backoffMs: 5,
       maxBackoffMs: 50,
+      fallbackUrl: "",
+      fallbackModel: "",
+      fallbackApiKey: "",
     });
+  });
+
+  it("reads fallback settings from the file and env", () => {
+    const fromFile = loadConfigFrom(
+      {
+        httpProxy: "http://h:1",
+        fallbackUrl: "https://fb.h/v1",
+        fallbackModel: "fb/model:free",
+        fallbackApiKey: "k",
+      },
+      {}
+    );
+    expect([fromFile.fallbackUrl, fromFile.fallbackModel, fromFile.fallbackApiKey]).toEqual([
+      "https://fb.h/v1",
+      "fb/model:free",
+      "k",
+    ]);
+
+    const fromEnv = loadConfigFrom(
+      { httpProxy: "http://h:1", fallbackUrl: "https://file.h", fallbackModel: "file-m" },
+      {
+        OPENCODE_FREE_FALLBACK_URL: "https://env.h",
+        OPENCODE_FREE_FALLBACK_MODEL: "env-m",
+        OPENCODE_FREE_FALLBACK_API_KEY: "env-k",
+      }
+    );
+    expect([fromEnv.fallbackUrl, fromEnv.fallbackModel, fromEnv.fallbackApiKey]).toEqual([
+      "https://env.h",
+      "env-m",
+      "env-k",
+    ]);
+  });
+
+  it("treats an empty fallback URL as disabled even when a model is set", () => {
+    expect(loadConfigFrom({ httpProxy: "http://h:1", fallbackModel: "m" }, {}).fallbackUrl).toBe(
+      ""
+    );
+  });
+
+  it("rejects a malformed fallback URL", () => {
+    expect(() =>
+      loadConfigFrom({ httpProxy: "http://h:1", fallbackUrl: "not a url", fallbackModel: "m" }, {})
+    ).toThrow(/fallbackUrl is not a valid URL/);
+  });
+
+  it("rejects a non-http fallback scheme", () => {
+    expect(() =>
+      loadConfigFrom(
+        { httpProxy: "http://h:1", fallbackUrl: "ftp://fb:21", fallbackModel: "m" },
+        {}
+      )
+    ).toThrow(/fallback scheme must be/);
+  });
+
+  it("requires a fallback model when a fallback URL is set", () => {
+    expect(() =>
+      loadConfigFrom({ httpProxy: "http://h:1", fallbackUrl: "https://fb.h/v1" }, {})
+    ).toThrow(/fallbackModel is required/);
   });
 
   it("clamps maxRetries to [0,100]", () => {

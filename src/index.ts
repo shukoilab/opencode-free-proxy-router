@@ -20,7 +20,7 @@ export interface ModelRequest {
 /** The subset of opencode's `retry` hook payload this plugin touches. */
 export interface RetryContext {
   attempt: number;
-  error: { status?: number; response?: { body?: string } };
+  error: { status?: number; retryAfterMs?: number; response?: { body?: string } };
   decision?: { retry: boolean; delay?: number };
 }
 
@@ -69,11 +69,11 @@ export function makeHook(
 
 /**
  * @purpose Build the `retry` hook that detects the free-tier limit and switches to the proxy (once).
- * @rationale A direct 429 is the moment we learn the direct IP is blocked: take the lock and force exactly one
- * retry, which re-enters `model.request` and — now that the lock is held — routes through the proxy. If the
- * lock is ALREADY held, this 429 arrived on the PROXY path: the proxy already exhausted its fresh-exit-IP
- * retries and was still limited (the limit is account-bound, not per-IP), so forcing another proxy round is
- * futile — we surface the error instead of looping.
+ * @rationale A 429 is the moment we learn the current path is limited: take the lock until the reset opencode
+ * parsed (`retryAfterMs`, else the default TTL) and force exactly one retry, which re-enters `model.request`
+ * and — now that the lock is held — routes through the proxy. If the lock is ALREADY held, this 429 arrived on
+ * the PROXY path and the proxy was still limited, so forcing another round is futile; opencode's own retry
+ * decision is left untouched and it surfaces the error.
  * @invariants Never throws; only acts on a limit response; does not overwrite an existing lock (relay keeps the
  * precise reset there); forces at most one direct->proxy retry per limit window.
  */
@@ -81,12 +81,13 @@ export function makeRetryHook(store: LimitStore, now: () => number = Date.now) {
   return (ctx: RetryContext): void => {
     if (!isLimitResponse(ctx.error.status ?? 0, ctx.error.response?.body)) return;
 
-    // Already locked => we are on the proxy path and it is also limited. Do not loop; let opencode surface it.
+    // Already locked => we are on the proxy path and it is also limited. Do not force another round; leave
+    // opencode's own retry decision untouched (it may still retry on its schedule, then surface the error).
     if (store.isLocked(now())) return;
 
-    // Direct path is limited: take the lock and force one retry so the next attempt goes through the proxy.
-    // (relay() refines the reset with the real retry-after when the proxy path is itself limited.)
-    store.lock(undefined, now());
+    // Direct path is limited: take the lock until the reset opencode parsed (else the default TTL) and force
+    // one retry so the next attempt goes through the proxy. relay() refines the reset if the proxy is limited.
+    store.lock(ctx.error.retryAfterMs, now());
     if (ctx.attempt < MAX_FORCED_ATTEMPTS) {
       ctx.decision = { retry: true, delay: 0 };
     }

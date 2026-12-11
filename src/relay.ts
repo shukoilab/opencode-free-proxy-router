@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { gunzipSync } from "node:zlib";
 import { isLimitResponse, parseRetryAfter } from "./limit.js";
 
 /** Carries a request's original upstream base URL to the loopback bridge. Private; stripped before forwarding. */
@@ -38,6 +39,12 @@ export interface ProxyPolicy {
   maxRetries: number;
   backoffMs: number;
   maxBackoffMs: number;
+  /** OpenAI-compatible base URL used when the free upstream is rate-limited; empty disables fallback. */
+  fallbackUrl?: string;
+  /** Model id sent to the fallback base URL. */
+  fallbackModel?: string;
+  /** Optional bearer token for the fallback provider. */
+  fallbackApiKey?: string;
 }
 
 /**
@@ -64,6 +71,56 @@ export function renderProxyUrl(raw: string): string {
   if (!raw.includes(TIMESTAMP_TOKEN)) return raw;
   lastTimestamp = Math.max(Date.now(), lastTimestamp + 1);
   return raw.replaceAll(TIMESTAMP_TOKEN, String(lastTimestamp));
+}
+
+/**
+ * @purpose Build the one-shot fallback request used when the free upstream is rate-limited.
+ * @rationale The anonymous free tier can be exhausted upstream (a global daily limit no proxy can lift); a
+ * configured OpenAI-compatible fallback keeps the session alive by re-issuing the same chat request with the
+ * fallback model. Only chat-completion JSON bodies are eligible, so unrelated traffic is never redirected.
+ * @param upstreamUrl The resolved upstream URL the original request was sent to.
+ * @param headers Inbound headers, used for `content-encoding` and `accept` only.
+ * @param body Raw inbound body (may be gzip-encoded).
+ * @returns The fallback request, or null when fallback is disabled, the URL is not a chat completion, or the
+ * body is not a JSON object.
+ * @invariants Never mutates the caller's body; the returned headers carry no client auth or session identifiers.
+ */
+export function buildFallbackRequest(
+  upstreamUrl: string,
+  headers: IncomingMessage["headers"],
+  body: Buffer,
+  cfg: ProxyPolicy
+): { url: string; headers: Record<string, string>; body: string } | null {
+  if (!cfg.fallbackUrl || !cfg.fallbackModel) return null;
+  if (!/\/chat\/completions\/?$/.test(upstreamUrl.split("?")[0])) return null;
+  if (!body.length) return null;
+
+  let text: string;
+  const encoding = headers["content-encoding"];
+  try {
+    text = encoding === "gzip" ? gunzipSync(body).toString("utf8") : body.toString("utf8");
+  } catch {
+    return null;
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+
+  const accept = headers.accept;
+  const fallbackHeaders: Record<string, string> = { "content-type": "application/json" };
+  if (accept) fallbackHeaders.accept = Array.isArray(accept) ? accept.join(", ") : accept;
+  if (cfg.fallbackApiKey) fallbackHeaders.authorization = `Bearer ${cfg.fallbackApiKey}`;
+
+  return {
+    url: `${cfg.fallbackUrl.replace(/\/+$/, "")}/chat/completions`,
+    headers: fallbackHeaders,
+    body: JSON.stringify({ ...(payload as Record<string, unknown>), model: cfg.fallbackModel }),
+  };
 }
 
 /**
@@ -180,6 +237,8 @@ export async function proxyFetch(
       } as RequestInit & { proxy: string });
 
       if (RETRYABLE_STATUS.has(resp.status) && attempt < cfg.maxRetries) {
+        // A configured fallback is a better use of the turn than burning every proxy retry on a global limit.
+        if (resp.status === 429 && cfg.fallbackUrl) return resp;
         await resp.body?.cancel();
         // Rate/transient status => try a fresh exit IP immediately; only 5xx stalls back off.
         const delay = resp.status >= 500 ? backoff(attempt, cfg) : 0;
@@ -269,14 +328,43 @@ export async function relay(
       onLimit(parseRetryAfter(upstream.headers.get("retry-after"), Date.now()));
     }
 
-    res.writeHead(upstream.status, relayableResponseHeaders(upstream.headers));
+    // The anonymous free tier can be globally exhausted; when a fallback provider is configured, re-issue the
+    // same chat request there instead of surfacing a limit the user cannot act on.
+    let served = upstream;
+    if (isLimitResponse(upstream.status)) {
+      const fallback = buildFallbackRequest(upstreamUrl, req.headers, body, cfg);
+      if (fallback) {
+        try {
+          const res2 = await fetchFn(fallback.url, {
+            method: "POST",
+            headers: fallback.headers,
+            body: fallback.body,
+            signal: abort.signal,
+          });
+          if (res2.ok) {
+            await upstream.body?.cancel();
+            served = res2;
+            console.error(
+              `[free-proxy-router] free tier limited; served the turn via fallback ${cfg.fallbackUrl}`
+            );
+          } else {
+            await res2.body?.cancel();
+          }
+        } catch (err) {
+          if (abort.signal.aborted) throw err;
+          // Fallback is best-effort; surface the original limit if it fails.
+        }
+      }
+    }
 
-    if (!upstream.body) {
+    res.writeHead(served.status, relayableResponseHeaders(served.headers));
+
+    if (!served.body) {
       res.end();
       return;
     }
 
-    const reader = upstream.body.getReader();
+    const reader = served.body.getReader();
     try {
       for (;;) {
         const { done, value } = await reader.read();

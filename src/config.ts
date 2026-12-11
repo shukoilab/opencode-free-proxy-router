@@ -11,6 +11,12 @@ export interface Config {
   maxRetries: number;
   backoffMs: number;
   maxBackoffMs: number;
+  /** OpenAI-compatible base URL used when the free upstream is rate-limited; empty disables fallback. */
+  fallbackUrl: string;
+  /** Model id sent to the fallback base URL; required when fallbackUrl is set. */
+  fallbackModel: string;
+  /** Optional bearer token for the fallback provider. */
+  fallbackApiKey: string;
 }
 
 /** The raw shape read from the config file (all optional; env overrides win). */
@@ -19,6 +25,9 @@ export interface ConfigFile {
   maxRetries?: number;
   backoffMs?: number;
   maxBackoffMs?: number;
+  fallbackUrl?: string;
+  fallbackModel?: string;
+  fallbackApiKey?: string;
 }
 
 /**
@@ -100,6 +109,32 @@ export function requireProxyUrl(raw: string): string {
 }
 
 /**
+ * @purpose Validate an optional fallback base URL, allowing the feature to be disabled by leaving it empty.
+ * @throws Error when the value is set but not an http(s) URL, or when no fallback model accompanies it.
+ * @invariants Empty input always returns ""; a non-empty result is always a usable http(s) base URL.
+ */
+function optionalFallbackUrl(raw: string, model: string): string {
+  if (!raw) return "";
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`[free-proxy-router] FATAL: fallbackUrl is not a valid URL: ${raw}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `[free-proxy-router] FATAL: fallback scheme must be http:// or https:// (found ${parsed.protocol}).`
+    );
+  }
+  if (!model) {
+    throw new Error(
+      "[free-proxy-router] FATAL: fallbackModel is required when fallbackUrl is set."
+    );
+  }
+  return raw;
+}
+
+/**
  * @purpose Coerce an env/config value to a non-negative integer within [min, max].
  * @throws Error when the value is not a finite number.
  */
@@ -171,12 +206,19 @@ export function loadConfigFrom(file: ConfigFile, env: NodeJS.ProcessEnv): Config
     backoffMs,
     num(env.OPENCODE_FREE_MAX_BACKOFF_MS ?? file.maxBackoffMs, 15_000, 0, 120_000)
   );
+  const fallbackModel = String(env.OPENCODE_FREE_FALLBACK_MODEL ?? file.fallbackModel ?? "").trim();
 
   return {
     httpProxy: requireProxyUrl(env.OPENCODE_FREE_HTTP_PROXY ?? file.httpProxy ?? ""),
     maxRetries: num(env.OPENCODE_FREE_MAX_RETRIES ?? file.maxRetries, 8, 0, 100),
     backoffMs,
     maxBackoffMs,
+    fallbackUrl: optionalFallbackUrl(
+      String(env.OPENCODE_FREE_FALLBACK_URL ?? file.fallbackUrl ?? "").trim(),
+      fallbackModel
+    ),
+    fallbackModel,
+    fallbackApiKey: String(env.OPENCODE_FREE_FALLBACK_API_KEY ?? file.fallbackApiKey ?? "").trim(),
   };
 }
 

@@ -68,6 +68,9 @@ These match opencode's own config dir on each platform. Fill in `httpProxy` and 
 | `maxRetries`   | `OPENCODE_FREE_MAX_RETRIES`    | `8`     | Extra attempts after the first failure.           |
 | `backoffMs`    | `OPENCODE_FREE_BACKOFF_MS`     | `1000`  | Base delay for transport-error backoff (ms).      |
 | `maxBackoffMs` | `OPENCODE_FREE_MAX_BACKOFF_MS` | `15000` | Cap for transport-error backoff (ms).             |
+| `fallbackUrl`  | `OPENCODE_FREE_FALLBACK_URL`   | —       | OpenAI-compatible base URL used when the free tier is exhausted. Empty disables fallback. |
+| `fallbackModel`| `OPENCODE_FREE_FALLBACK_MODEL` | —       | Model id sent to the fallback. Required when `fallbackUrl` is set. |
+| `fallbackApiKey`| `OPENCODE_FREE_FALLBACK_API_KEY` | —     | Optional bearer token for the fallback.           |
 
 Rate-limited responses are retried **immediately on a fresh connection** (a new exit IP needs no waiting); only transport errors use exponential backoff. Each attempt sends `connection: close` and disables keep-alive, so the proxy opens a **new connection — hence a new rotated exit IP — for every attempt** instead of reusing a pooled one.
 
@@ -84,6 +87,19 @@ If `httpProxy` contains `{timestamp}`, every attempt replaces it with a **unique
 ```
 
 A URL without the placeholder is used verbatim.
+
+### Fallback when the free tier is exhausted
+
+The anonymous free tier can be limited globally (a daily quota no proxy rotation can lift). Set an OpenAI-compatible fallback and the plugin re-issues the same chat request there when the direct and proxy paths both return a limit:
+
+```json
+{
+  "fallbackUrl": "https://api.kilo.ai/api/gateway",
+  "fallbackModel": "kilo-auto/free"
+}
+```
+
+Only chat-completion JSON requests are eligible; the model id is replaced with `fallbackModel` and the request is sent **without** your proxy, client auth headers, or session identifiers. The prompt leaves for that provider, so point `fallbackUrl` at something you trust (for example a local gateway). Empty `fallbackUrl` disables the feature.
 
 ## How it works
 
@@ -102,7 +118,7 @@ OpenCode ──model.request hook──► rewrite baseURL for *-free models
 1. The plugin starts a loopback HTTP server (127.0.0.1 only).
 2. It registers `model.request` and `retry` hooks scoped to the `opencode` provider. A `-free` model goes direct until a limit is seen; a `429` makes the `retry` hook take a lock (until the reset time) and force one retry.
 3. While the lock is held, the `model.request` hook moves the real upstream base URL into an internal `x-fpr-target` header and points `baseURL` at the bridge. Unlocked requests are left untouched.
-4. The bridge rebuilds the upstream URL, relays the request through the proxy, retries transient/rate-limit failures on fresh exit IPs, extends the lock from the proxy's `retry-after` if the proxy path is also limited, and streams the response back.
+4. The bridge rebuilds the upstream URL, relays the request through the proxy, retries transient/rate-limit failures on fresh exit IPs, extends the lock from the proxy's `retry-after` if the proxy path is also limited, and streams the response back. If a `fallbackUrl` is configured and the proxy path is still limited, the same chat request is re-issued there with `fallbackModel`.
 
 The `x-fpr-target` header is stripped before anything reaches the upstream.
 

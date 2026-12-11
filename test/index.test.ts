@@ -141,13 +141,20 @@ describe("makeRetryHook", () => {
 
   it("does NOT force a retry when the lock is already held (proxy path also limited)", () => {
     // Already locked means the request was routed through the proxy, which is also limited.
-    // Looping another proxy round is futile; surface the error instead.
+    // Forcing another round is futile; leave opencode's own decision untouched.
     const store = storeAt(1000, true);
     const before = store.snapshot().resetAt;
     const ctx = retryCtx({ attempt: 1 });
     makeRetryHook(store, () => 1000)(ctx);
     expect(ctx.decision).toBeUndefined();
     expect(store.snapshot().resetAt).toBe(before); // lock not re-windowed
+  });
+
+  it("locks for the reset opencode parsed (retryAfterMs) instead of the default TTL", () => {
+    const store = storeAt(1000, false);
+    const ctx = retryCtx({ error: { status: 429, retryAfterMs: 90_000 } });
+    makeRetryHook(store, () => 1000)(ctx);
+    expect(store.snapshot().resetAt).toBe(91_000);
   });
 });
 
@@ -166,7 +173,15 @@ describe("activate", () => {
 
     const cleanup = await activate(
       ctx,
-      { httpProxy: "http://p:1", maxRetries: 1, backoffMs: 0, maxBackoffMs: 0 },
+      {
+        httpProxy: "http://p:1",
+        maxRetries: 1,
+        backoffMs: 0,
+        maxBackoffMs: 0,
+        fallbackUrl: "",
+        fallbackModel: "",
+        fallbackApiKey: "",
+      },
       storeAt(0, false)
     );
     expect(registered).toEqual(["model.request", "retry"]);
