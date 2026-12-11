@@ -1,3 +1,10 @@
+# [1.3.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.2.0...v1.3.0) (2026-12-11)
+
+
+### Features
+
+* **relay:** fall back to a configured provider when the free tier is exhausted ([b3463a3](https://github.com/shukoilab/opencode-free-proxy-router/commit/b3463a3919d3d3b8dd8ab5edab67d465ee113a8b))
+
 # [1.2.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.1.1...v1.2.0) (2026-12-10)
 
 

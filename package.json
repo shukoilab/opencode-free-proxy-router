@@ -1,6 +1,6 @@
 {
   "name": "opencode-free-proxy-router",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "OpenCode plugin that routes all *-free models through a rotating HTTP proxy with automatic retry, keeping free-tier usage alive when your exit IP hits the rate limit.",
   "type": "module",
   "main": "./index.ts",
