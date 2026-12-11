@@ -1,3 +1,10 @@
+# [1.4.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.3.0...v1.4.0) (2026-12-11)
+
+
+### Features
+
+* add proxy-pool hunting and stale free-limit cleanup ([662b33a](https://github.com/shukoilab/opencode-free-proxy-router/commit/662b33af7fed63e0bba320dc5ad9573ac2b32fc1))
+
 # [1.3.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.2.0...v1.3.0) (2026-12-11)
 
 
