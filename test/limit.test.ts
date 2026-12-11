@@ -57,7 +57,7 @@ describe("createLimitStore (in-memory)", () => {
     const s = createLimitStore("", () => 0);
     expect(s.isLocked(0)).toBe(false);
     expect(s.remainingMs(0)).toBe(0);
-    expect(s.snapshot()).toEqual({ resetAt: null });
+    expect(s.snapshot()).toEqual({ resetAt: null, proxyIndex: 0, fallbackBlockedUntil: null });
     expect(s.path).toBe("");
   });
 
@@ -89,7 +89,65 @@ describe("createLimitStore (in-memory)", () => {
     s.lock(1000, 0);
     s.clear();
     expect(s.isLocked(0)).toBe(false);
-    expect(s.snapshot()).toEqual({ resetAt: null });
+    expect(s.snapshot()).toEqual({ resetAt: null, proxyIndex: 0, fallbackBlockedUntil: null });
+  });
+
+  it("tracks the proxy cursor and resets it on a new lock window", () => {
+    let t = 0;
+    const s = createLimitStore("", () => t);
+    s.lock(1000, t);
+    s.setProxyIndex(3);
+    expect(s.proxyIndex()).toBe(3);
+    s.advanceProxy(5);
+    expect(s.proxyIndex()).toBe(4);
+    // Extending the active window keeps the learned cursor.
+    s.lock(1000, t);
+    expect(s.proxyIndex()).toBe(4);
+    // A new window after expiry starts the hunt from entry 0.
+    t = 5000;
+    s.lock(1000, t);
+    expect(s.proxyIndex()).toBe(0);
+  });
+
+  it("wraps the proxy cursor modulo the pool size", () => {
+    const s = createLimitStore("", () => 0);
+    s.lock(1000, 0);
+    s.setProxyIndex(2);
+    expect(s.advanceProxy(3)).toBe(0);
+    expect(s.advanceProxy(0)).toBe(0); // invalid count is a no-op
+    expect(s.advanceProxy(Number.NaN)).toBe(0);
+  });
+
+  it("blocks the fallback for its cooldown and clears it on a new window", () => {
+    let t = 0;
+    const s = createLimitStore("", () => t);
+    s.lock(10_000, t);
+    expect(s.isFallbackBlocked()).toBe(false);
+    const until = s.blockFallback(1000);
+    expect(until).toBe(1000);
+    expect(s.fallbackBlockedUntil()).toBe(1000);
+    expect(s.isFallbackBlocked()).toBe(true);
+    t = 999;
+    expect(s.isFallbackBlocked()).toBe(true);
+    t = 1000;
+    expect(s.isFallbackBlocked()).toBe(false);
+    // A new lock window clears the stale cooldown.
+    s.blockFallback(5000);
+    t = 20_000;
+    s.lock(1000, t);
+    expect(s.isFallbackBlocked()).toBe(false);
+  });
+
+  it("uses the default fallback TTL and ignores an invalid proxy index", () => {
+    const s = createLimitStore("", () => 0);
+    expect(s.proxyIndex()).toBe(0); // unlocked
+    s.lock(10_000, 0);
+    s.setProxyIndex(Number.NaN);
+    expect(s.proxyIndex()).toBe(0);
+    s.setProxyIndex(-2);
+    expect(s.proxyIndex()).toBe(0);
+    expect(s.blockFallback()).toBe(5 * 60 * 1000);
+    expect(s.blockFallback(0)).toBe(1); // clamps to at least 1ms
   });
 });
 
@@ -106,7 +164,7 @@ describe("createLimitStore (file-backed)", () => {
     const s = createLimitStore(path, () => 1000);
     s.lock(5000, 1000);
     const onDisk = JSON.parse(readFileSync(path, "utf8"));
-    expect(onDisk).toEqual({ resetAt: 6000 });
+    expect(onDisk).toEqual({ resetAt: 6000, proxyIndex: 0, fallbackBlockedUntil: null });
     // A fresh store over the same file sees the lock (restart survival).
     const reloaded = createLimitStore(path, () => 1000);
     expect(reloaded.isLocked(1000)).toBe(true);
@@ -117,8 +175,34 @@ describe("createLimitStore (file-backed)", () => {
     const s = createLimitStore(path, () => 0);
     s.lock(1000, 0);
     s.clear();
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ resetAt: null });
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      resetAt: null,
+      proxyIndex: 0,
+      fallbackBlockedUntil: null,
+    });
     expect(createLimitStore(path).isLocked(0)).toBe(false);
+  });
+
+  it("loads a legacy { resetAt } lock with default hunt state", () => {
+    writeFileSync(path, JSON.stringify({ resetAt: 6000 }));
+    const s = createLimitStore(path, () => 1000);
+    expect(s.snapshot()).toEqual({
+      resetAt: 6000,
+      proxyIndex: 0,
+      fallbackBlockedUntil: null,
+    });
+  });
+
+  it("persists the proxy cursor and fallback cooldown across reloads", () => {
+    const t = 1000;
+    const s = createLimitStore(path, () => t);
+    s.lock(60_000, t);
+    s.setProxyIndex(2);
+    s.blockFallback(10_000);
+    const reloaded = createLimitStore(path, () => t);
+    expect(reloaded.proxyIndex()).toBe(2);
+    expect(reloaded.isFallbackBlocked()).toBe(true);
+    expect(reloaded.snapshot().fallbackBlockedUntil).toBe(11_000);
   });
 
   it("tolerates a corrupt lock file (treated as unlocked)", () => {

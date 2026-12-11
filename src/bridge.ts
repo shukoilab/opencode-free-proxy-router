@@ -1,5 +1,6 @@
 import http from "node:http";
 import type { Config } from "./config.js";
+import type { LimitStore } from "./limit.js";
 import { type LimitObserver, relay } from "./relay.js";
 
 /** A relay handler: given a request and response, proxy the request upstream and stream the reply. */
@@ -20,6 +21,7 @@ export function formatBaseURL(port: number): string {
  * @param cfg Proxy/retry policy.
  * @param onLimit Notified when an upstream 429 arrives through the proxy (keeps the lock fresh).
  * @param handler Relay implementation (injectable for tests; defaults to the real proxy relay).
+ * @param store Lock store carrying the proxy-pool cursor and fallback cooldown between turns.
  * @returns The bridge's base URL (e.g. http://127.0.0.1:PORT) and a close function.
  * @throws Error when the socket cannot bind.
  * @invariants One server per process; closing it releases the port and stops accepting connections.
@@ -27,7 +29,8 @@ export function formatBaseURL(port: number): string {
 export function startBridge(
   cfg: Config,
   onLimit?: LimitObserver,
-  handler: RelayHandler = (req, res) => relay(req, res, cfg, fetch, onLimit)
+  store?: LimitStore,
+  handler: RelayHandler = (req, res) => relay(req, res, cfg, fetch, onLimit, store)
 ): Promise<{ baseURL: string; close: () => void }> {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {

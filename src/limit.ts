@@ -5,14 +5,24 @@ import { dirname } from "node:path";
  * @purpose Persisted rate-limit lock for the free tier, shared across the whole plugin (global single lock).
  * @rationale The upstream limit is per exit IP and self-heals at a time given by `retry-after`; we remember
  * that reset instant (UTC epoch ms) so we only route through the proxy while the direct IP is actually blocked.
- * @invariants `resetAt` is UTC epoch millis or null; `isLocked` is time-based, so an expired lock is inert.
+ * The same record carries which proxy entry to start from next and until when the fallback provider is blocked,
+ * so a failed proxy/fallback is not retried on every turn.
+ * @invariants `resetAt` is UTC epoch millis or null; `proxyIndex` is a non-negative integer; `isLocked` is
+ * time-based, so an expired lock is inert and resets the hunt state on the next lock.
  */
 export interface LimitLock {
   resetAt: number | null;
+  /** Next entry in the configured proxy pool to start from. */
+  proxyIndex: number;
+  /** Epoch ms until which the fallback provider is skipped. */
+  fallbackBlockedUntil: number | null;
 }
 
 /** Fallback lock duration when the upstream gives no usable `retry-after` (24h). */
 export const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Default fallback-provider block when it answers without a usable `retry-after` (5m). */
+export const DEFAULT_FALLBACK_TTL_MS = 5 * 60 * 1000;
 
 /** File holding the lock next to the plugin's config (git-ignored runtime artifact). */
 export const LOCK_FILE_NAME = "free-proxy-router.lock";
@@ -70,6 +80,18 @@ export interface LimitStore {
   lock(ttlMs?: number, nowMs?: number): number;
   /** Drop the lock (used when an expired lock is observed). */
   clear(): void;
+  /** Next proxy-pool entry to start from (0 when unlocked). */
+  proxyIndex(): number;
+  /** Persist the proxy entry that should be tried first on the next turn. */
+  setProxyIndex(index: number): void;
+  /** Move to the next pool entry after a failed attempt; returns the new index. */
+  advanceProxy(count: number): number;
+  /** True while the fallback provider is in its cooldown. */
+  isFallbackBlocked(): boolean;
+  /** Epoch ms until which the fallback is blocked, or null. */
+  fallbackBlockedUntil(): number | null;
+  /** Block the fallback provider for `retryAfterMs` (or the default fallback TTL); returns the epoch ms. */
+  blockFallback(retryAfterMs?: number | null): number;
   /** Snapshot of the persisted lock. */
   snapshot(): LimitLock;
   /** Path of the backing file ("" for a memory-only store). */
@@ -81,14 +103,23 @@ export interface LimitStore {
  * @invariants Never throws; a non-finite/invalid `resetAt` becomes null.
  */
 function readLock(path: string): LimitLock {
-  if (!path || !existsSync(path)) return { resetAt: null };
+  const empty: LimitLock = { resetAt: null, proxyIndex: 0, fallbackBlockedUntil: null };
+  if (!path || !existsSync(path)) return empty;
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<LimitLock>;
     const resetAt =
       typeof raw.resetAt === "number" && Number.isFinite(raw.resetAt) ? raw.resetAt : null;
-    return { resetAt };
+    const proxyIndex =
+      typeof raw.proxyIndex === "number" && Number.isInteger(raw.proxyIndex) && raw.proxyIndex >= 0
+        ? raw.proxyIndex
+        : 0;
+    const fallbackBlockedUntil =
+      typeof raw.fallbackBlockedUntil === "number" && Number.isFinite(raw.fallbackBlockedUntil)
+        ? raw.fallbackBlockedUntil
+        : null;
+    return { resetAt, proxyIndex, fallbackBlockedUntil };
   } catch {
-    return { resetAt: null };
+    return empty;
   }
 }
 
@@ -120,19 +151,44 @@ export function createLimitStore(path: string = "", now: () => number = Date.now
 
   const remainingMs = (nowMs: number = now()): number =>
     state.resetAt === null ? 0 : Math.max(0, state.resetAt - nowMs);
+  const locked = (nowMs: number = now()): boolean => remainingMs(nowMs) > 0;
 
   return {
     path,
-    isLocked: (nowMs: number = now()) => remainingMs(nowMs) > 0,
+    isLocked: (nowMs: number = now()) => locked(nowMs),
     remainingMs,
     lock: (ttlMs: number = DEFAULT_TTL_MS, nowMs: number = now()) => {
-      state = { resetAt: nowMs + Math.max(1, ttlMs) };
+      // A fresh window starts a fresh hunt; extending an active window keeps the learned proxy/fallback state.
+      if (!locked(nowMs)) {
+        state.proxyIndex = 0;
+        state.fallbackBlockedUntil = null;
+      }
+      state.resetAt = nowMs + Math.max(1, ttlMs);
       writeLock(path, state);
       return state.resetAt as number;
     },
     clear: () => {
-      state = { resetAt: null };
+      state = { resetAt: null, proxyIndex: 0, fallbackBlockedUntil: null };
       writeLock(path, state);
+    },
+    proxyIndex: () => (locked() ? state.proxyIndex : 0),
+    setProxyIndex: (index: number) => {
+      state.proxyIndex = Number.isFinite(index) && index >= 0 ? Math.trunc(index) : 0;
+      writeLock(path, state);
+    },
+    advanceProxy: (count: number) => {
+      if (!Number.isFinite(count) || count <= 0) return state.proxyIndex;
+      state.proxyIndex = (state.proxyIndex + 1) % Math.trunc(count);
+      writeLock(path, state);
+      return state.proxyIndex;
+    },
+    isFallbackBlocked: () =>
+      state.fallbackBlockedUntil !== null && now() < state.fallbackBlockedUntil,
+    fallbackBlockedUntil: () => state.fallbackBlockedUntil,
+    blockFallback: (retryAfterMs?: number | null) => {
+      state.fallbackBlockedUntil = now() + Math.max(1, retryAfterMs ?? DEFAULT_FALLBACK_TTL_MS);
+      writeLock(path, state);
+      return state.fallbackBlockedUntil;
     },
     snapshot: () => ({ ...state }),
   };

@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createLimitStore } from "../src/limit.js";
 import {
   backoff,
   buildFallbackRequest,
@@ -211,6 +212,69 @@ describe("proxyFetch", () => {
     expect(calls).toHaveLength(policy.maxRetries + 1); // all entries tried, then give up
     expect((calls[0] as RequestInit & { proxy?: string }).proxy).toBe("http://p1:1");
     expect((calls[1] as RequestInit & { proxy?: string }).proxy).toBe("http://p2:2");
+  });
+
+  it("starts from the persisted proxy cursor and saves the working entry", async () => {
+    const store = createLimitStore("", () => 0);
+    store.lock(60_000, 0);
+    store.setProxyIndex(1);
+    const pool = { ...policy, httpProxies: ["http://p1:1", "http://p2:2"] };
+    const { fn, calls } = fakeFetch([async () => json(200)]);
+    await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      pool,
+      new AbortController().signal,
+      fn,
+      store
+    );
+    expect((calls[0] as RequestInit & { proxy?: string }).proxy).toBe("http://p2:2");
+    expect(store.proxyIndex()).toBe(1);
+  });
+
+  it("advances the persisted cursor after a limited proxy", async () => {
+    const store = createLimitStore("", () => 0);
+    store.lock(60_000, 0);
+    const pool = { ...policy, httpProxies: ["http://p1:1", "http://p2:2"] };
+    const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
+    await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      pool,
+      new AbortController().signal,
+      fn,
+      store
+    );
+    expect(calls.map((c) => (c as RequestInit & { proxy?: string }).proxy)).toEqual([
+      "http://p1:1",
+      "http://p2:2",
+    ]);
+    expect(store.proxyIndex()).toBe(1);
+  });
+
+  it("advances the persisted cursor after a transport error", async () => {
+    const store = createLimitStore("", () => 0);
+    store.lock(60_000, 0);
+    const pool = { ...policy, httpProxies: ["http://p1:1", "http://p2:2"] };
+    const { fn, calls } = fakeFetch([
+      async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      async () => json(200),
+    ]);
+    await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      pool,
+      new AbortController().signal,
+      fn,
+      store
+    );
+    expect(calls.map((c) => (c as RequestInit & { proxy?: string }).proxy)).toEqual([
+      "http://p1:1",
+      "http://p2:2",
+    ]);
+    expect(store.proxyIndex()).toBe(1);
   });
 
   it("retries a 429 immediately (no backoff) and succeeds", async () => {
@@ -616,6 +680,66 @@ describe("relay", () => {
     expect(rec.body).toBe("fallback-ok");
     expect(seen[1].url).toBe("https://fb.h/v1/chat/completions");
     expect(JSON.parse(seen[1].body ?? "{}").model).toBe("fb/model:free");
+  });
+
+  it("moves to the next proxy after the fallback is also limited", async () => {
+    const cfg = {
+      ...policy,
+      maxRetries: 0,
+      httpProxies: ["http://p1:1", "http://p2:2"],
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "m",
+    };
+    const store = createLimitStore("", () => 0);
+    store.lock(60_000, 0);
+    const seen: string[] = [];
+    const limits: Array<number | null> = [];
+    const fetchFn: FetchFn = async (url, init) => {
+      const proxy = (init as RequestInit & { proxy?: string }).proxy;
+      seen.push(proxy ?? url);
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      cfg,
+      fetchFn,
+      (ms) => limits.push(ms),
+      store
+    );
+    expect(rec.status).toBe(429);
+    expect(seen).toEqual(["http://p1:1", "https://fb.h/v1/chat/completions", "http://p2:2"]);
+    expect(limits).toHaveLength(2); // first proxy pass + the post-fallback pass
+    expect(store.isFallbackBlocked()).toBe(true);
+  });
+
+  it("skips the fallback while it is in cooldown", async () => {
+    const cfg = {
+      ...policy,
+      maxRetries: 0,
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "m",
+    };
+    const store = createLimitStore("", () => 0);
+    store.lock(60_000, 0);
+    store.blockFallback(30_000);
+    let fallbackCalls = 0;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) fallbackCalls += 1;
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      cfg,
+      fetchFn,
+      undefined,
+      store
+    );
+    expect(rec.status).toBe(429);
+    expect(fallbackCalls).toBe(0);
   });
 
   it("surfaces the original 429 when the fallback answers non-2xx", async () => {

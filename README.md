@@ -105,6 +105,19 @@ A URL without the placeholder is used verbatim.
 
 The primary is always entry 0; duplicates are dropped. Each entry supports `{timestamp}` independently. If the pool is exhausted the normal limit/fallback path applies. Keep entries within a provider that rotates the egress address on its own (`http://bk:…@207.180.19.94:8888` in this setup) instead of hammering a metered pool.
 
+The lock file persists the hunt across turns: `{ "resetAt", "proxyIndex", "fallbackBlockedUntil" }`. `429`/transport failures advance `proxyIndex`, a working entry is pinned, and a new limit window resets the cursor — so a dead proxy is not retried first on every turn.
+
+### Fallback state machine
+
+When the direct path is limited, the flow is:
+
+```
+direct 429 → lock → proxy[proxyIndex] → next pool entry → fallback
+                                                    └─ fallback 429 → block fallback → next proxy entry
+```
+
+A fallback `429` sets `fallbackBlockedUntil` from its `retry-after` (5 minutes when absent) and the plugin retries the proxy path from the next entry. While the fallback is in cooldown it is skipped, so a limited fallback does not cost a request on every turn. The original `429` is surfaced only when the proxies and the fallback are all exhausted.
+
 ### Clearing the stale free-limit banner
 
 opencode stores a failed `provider.free-limit` outcome in its history, so the "used today's free messages" banner keeps sticking even after a later turn succeeds. Clean it (messages are kept, a backup is written first):
@@ -147,7 +160,7 @@ OpenCode ──model.request hook──► rewrite baseURL for *-free models
 1. The plugin starts a loopback HTTP server (127.0.0.1 only).
 2. It registers `model.request` and `retry` hooks scoped to the `opencode` provider. A `-free` model goes direct until a limit is seen; a `429` makes the `retry` hook take a lock (until the reset time) and force one retry.
 3. While the lock is held, the `model.request` hook moves the real upstream base URL into an internal `x-fpr-target` header and points `baseURL` at the bridge. Unlocked requests are left untouched.
-4. The bridge rebuilds the upstream URL, relays the request through the proxy, retries transient/rate-limit failures on fresh exit IPs, extends the lock from the proxy's `retry-after` if the proxy path is also limited, and streams the response back. If a `fallbackUrl` is configured and the proxy path is still limited, the same chat request is re-issued there with `fallbackModel`.
+4. The bridge rebuilds the upstream URL, relays the request through the proxy pool starting at the persisted `proxyIndex`, retries transient/rate-limit failures on fresh exit IPs, and extends the lock from the proxy's `retry-after` if the proxy path is also limited. If a `fallbackUrl` is configured and the proxy path is still limited, the same chat request is re-issued there with `fallbackModel`; if the fallback is limited too, it is blocked for its reset and the hunt resumes at the next proxy entry.
 
 The `x-fpr-target` header is stripped before anything reaches the upstream.
 

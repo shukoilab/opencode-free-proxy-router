@@ -126,7 +126,7 @@ export async function activate(
   store: LimitStore = defaultStore(),
   now: () => number = Date.now
 ): Promise<() => Promise<void>> {
-  const { baseURL, close } = await startBridge(cfg, makeLimitObserver(store, now));
+  const { baseURL, close } = await startBridge(cfg, makeLimitObserver(store, now), store);
 
   const route = await ctx.session.hook(
     "model.request",
