@@ -1,3 +1,10 @@
+# [1.6.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.5.0...v1.6.0) (2026-12-11)
+
+
+### Features
+
+* **ranker:** auto-select a fallback model at or above the original rank ([0a14981](https://github.com/shukoilab/opencode-free-proxy-router/commit/0a14981b22b4aa3dca86a441e9a99a4de826306c))
+
 # [1.5.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.4.0...v1.5.0) (2026-12-11)
 
 
