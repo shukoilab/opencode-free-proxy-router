@@ -172,6 +172,47 @@ describe("proxyFetch", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("hunts across the proxy pool: each attempt uses the next entry", async () => {
+    const pool = {
+      ...policy,
+      httpProxies: ["http://p1:1", "http://p2:2"],
+    };
+    const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      pool,
+      new AbortController().signal,
+      fn
+    );
+    expect(r.status).toBe(200);
+    expect(calls.map((c) => (c as RequestInit & { proxy?: string }).proxy)).toEqual([
+      "http://p1:1",
+      "http://p2:2",
+    ]);
+  });
+
+  it("keeps hunting through the pool on a fallback-configured 429", async () => {
+    const pool = {
+      ...policy,
+      httpProxies: ["http://p1:1", "http://p2:2"],
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "m",
+    };
+    const { fn, calls } = fakeFetch([async () => json(429)]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      pool,
+      new AbortController().signal,
+      fn
+    );
+    expect(r.status).toBe(429);
+    expect(calls).toHaveLength(policy.maxRetries + 1); // all entries tried, then give up
+    expect((calls[0] as RequestInit & { proxy?: string }).proxy).toBe("http://p1:1");
+    expect((calls[1] as RequestInit & { proxy?: string }).proxy).toBe("http://p2:2");
+  });
+
   it("retries a 429 immediately (no backoff) and succeeds", async () => {
     const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
     const r = await proxyFetch(

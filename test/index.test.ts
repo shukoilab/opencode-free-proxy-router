@@ -175,6 +175,7 @@ describe("activate", () => {
       ctx,
       {
         httpProxy: "http://p:1",
+        httpProxies: ["http://p:1"],
         maxRetries: 1,
         backoffMs: 0,
         maxBackoffMs: 0,

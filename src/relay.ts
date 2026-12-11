@@ -36,6 +36,8 @@ export type FetchFn = (url: string, init: RequestInit) => Promise<Response>;
 /** Policy knobs that proxyFetch needs. */
 export interface ProxyPolicy {
   httpProxy: string;
+  /** Ordered pool; each attempt uses the next entry (hunt). Defaults to [httpProxy]. */
+  httpProxies?: string[];
   maxRetries: number;
   backoffMs: number;
   maxBackoffMs: number;
@@ -209,8 +211,8 @@ export function resolveUpstream(targetRaw: string | undefined, incomingUrl: stri
  * @purpose Fetch an upstream URL through the rotating proxy, retrying transient failures.
  * @rationale Each attempt opens a fresh proxy connection (connection: close, keepalive: false, fresh undici)
  * so a 429 from one exhausted exit IP is retried immediately on a new IP rather than stalling on its
- * (hours-long) Retry-After. A `{timestamp}` placeholder in the proxy URL is re-rendered per attempt, which is
- * how session-scoped rotating providers are forced onto a new session/exit IP. Only transport errors and 5xx back off.
+ * (hours-long) Retry-After. With `httpProxies`, each attempt moves to the next pool entry (hunt) and a
+ * `{timestamp}` placeholder is re-rendered per attempt. Only transport errors and 5xx back off.
  * @param init Reconstructed upstream request (headers already stripped of hop-by-hop fields).
  * @returns The first non-retryable Response, or the last Response once the retry budget is spent.
  * @throws The last transport error when every attempt throws; throws immediately once aborted.
@@ -223,6 +225,7 @@ export async function proxyFetch(
   signal: AbortSignal,
   fetchFn: FetchFn = fetch
 ): Promise<Response> {
+  const pool = cfg.httpProxies?.length ? cfg.httpProxies : [cfg.httpProxy];
   let lastError: unknown = null;
   for (let attempt = 0; attempt <= cfg.maxRetries; attempt++) {
     if (signal.aborted) throw new Error("Request aborted by the client.");
@@ -231,14 +234,15 @@ export async function proxyFetch(
         method: init.method,
         headers: { ...init.headers, connection: "close" },
         body: init.body as BodyInit | undefined,
-        proxy: renderProxyUrl(cfg.httpProxy),
+        proxy: renderProxyUrl(pool[attempt % pool.length]),
         keepalive: false,
         signal,
       } as RequestInit & { proxy: string });
 
       if (RETRYABLE_STATUS.has(resp.status) && attempt < cfg.maxRetries) {
-        // A configured fallback is a better use of the turn than burning every proxy retry on a global limit.
-        if (resp.status === 429 && cfg.fallbackUrl) return resp;
+        // With a configured fallback, a single exhausted proxy is a better hand-off than burning retries
+        // on it; a pool larger than one is itself the hunt, so keep trying the next exit.
+        if (resp.status === 429 && cfg.fallbackUrl && pool.length === 1) return resp;
         await resp.body?.cancel();
         // Rate/transient status => try a fresh exit IP immediately; only 5xx stalls back off.
         const delay = resp.status >= 500 ? backoff(attempt, cfg) : 0;

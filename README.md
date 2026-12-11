@@ -64,7 +64,8 @@ These match opencode's own config dir on each platform. Fill in `httpProxy` and 
 
 | Key            | Env override                   | Default | Meaning                                           |
 | -------------- | ------------------------------ | ------- | ------------------------------------------------- |
-| `httpProxy`    | `OPENCODE_FREE_HTTP_PROXY`     | —       | HTTP/HTTPS proxy URL; `{timestamp}` expands per attempt. **Required**; fails closed. |
+| `httpProxy`    | `OPENCODE_FREE_HTTP_PROXY`     | —       | Primary HTTP/HTTPS proxy URL; `{timestamp}` expands per attempt. **Required** unless `httpProxies` is set. |
+| `httpProxies`  | `OPENCODE_FREE_HTTP_PROXIES`   | —       | Ordered proxy pool (comma-separated env). Each attempt hunts the next entry. |
 | `maxRetries`   | `OPENCODE_FREE_MAX_RETRIES`    | `8`     | Extra attempts after the first failure.           |
 | `backoffMs`    | `OPENCODE_FREE_BACKOFF_MS`     | `1000`  | Base delay for transport-error backoff (ms).      |
 | `maxBackoffMs` | `OPENCODE_FREE_MAX_BACKOFF_MS` | `15000` | Cap for transport-error backoff (ms).             |
@@ -87,6 +88,34 @@ If `httpProxy` contains `{timestamp}`, every attempt replaces it with a **unique
 ```
 
 A URL without the placeholder is used verbatim.
+
+### Proxy pool & hunt
+
+`httpProxy` may be complemented by `httpProxies` (order matters). Every attempt uses the **next entry** in the pool — so a `429` or transport error from one exit is retried on the next one, which is the hunt:
+
+```json
+{
+  "httpProxy": "http://user:pass@proxy-a.example:8888",
+  "httpProxies": [
+    "http://user:pass@proxy-b.example:8888",
+    "http://user:pass@proxy-c.example:8888"
+  ]
+}
+```
+
+The primary is always entry 0; duplicates are dropped. Each entry supports `{timestamp}` independently. If the pool is exhausted the normal limit/fallback path applies. Keep entries within a provider that rotates the egress address on its own (`http://bk:…@207.180.19.94:8888` in this setup) instead of hammering a metered pool.
+
+### Clearing the stale free-limit banner
+
+opencode stores a failed `provider.free-limit` outcome in its history, so the "used today's free messages" banner keeps sticking even after a later turn succeeds. Clean it (messages are kept, a backup is written first):
+
+```bash
+bun run clean-limit                 # auto-discover every opencode profile DB
+bun run clean-limit --dry-run       # report only, roll back
+bun run clean-limit /path/opencode.db   # one database (or a directory)
+```
+
+The command drops the error payload, flips the stored outcome to succeeded, deletes stale inbox alerts, and resets the session's idle flag. It never deletes message rows; a failed compaction artifact is the only row removed (opencode cannot decode it once its error is stripped). Stop opencode first for a fully quiescent database; a live run is written in one short transaction and the app may need a restart to show the cleaned rows.
 
 ### Fallback when the free tier is exhausted
 
@@ -138,6 +167,7 @@ bun run typecheck:test # tsc --noEmit (src + tests)
 bun run test           # Vitest unit suite (100% coverage gate)
 bun run test:watch     # Vitest in watch mode
 bun run test:e2e       # deterministic integration: fake upstream + fake rotating proxy
+bun run clean-limit    # clear stale provider.free-limit rows from opencode DBs (backup first)
 bun run ci             # biome ci + typecheck + vitest --coverage + e2e (what CI runs)
 ```
 

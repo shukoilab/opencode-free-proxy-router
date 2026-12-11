@@ -8,6 +8,8 @@ import { dirname, join } from "node:path";
  */
 export interface Config {
   httpProxy: string;
+  /** Ordered pool; every attempt uses the next entry (hunt). Always contains httpProxy as entry 0. */
+  httpProxies: string[];
   maxRetries: number;
   backoffMs: number;
   maxBackoffMs: number;
@@ -22,6 +24,7 @@ export interface Config {
 /** The raw shape read from the config file (all optional; env overrides win). */
 export interface ConfigFile {
   httpProxy?: string;
+  httpProxies?: string[];
   maxRetries?: number;
   backoffMs?: number;
   maxBackoffMs?: number;
@@ -200,6 +203,33 @@ export function bootstrapConfigFile(
  * @throws Error on a missing/malformed proxy URL, a non-numeric value, or out-of-range bounds.
  * @invariants Env wins over file over defaults; numeric values are clamped; maxBackoffMs >= backoffMs.
  */
+/**
+ * @purpose Build the ordered proxy pool: the single primary plus `httpProxies` (file or env), deduped.
+ * @rationale Hunt works by moving to the next entry on a limit/transport failure, so order is meaningful;
+ * duplicates would waste attempts on the same exit.
+ * @throws Error when the pool is empty or any entry is not an http(s) URL.
+ * @invariants Entry 0 is the primary `httpProxy`; the returned array always has at least one element.
+ */
+function buildProxyPool(file: ConfigFile, env: NodeJS.ProcessEnv): string[] {
+  const envList = String(env.OPENCODE_FREE_HTTP_PROXIES ?? "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const fileList = Array.isArray(file.httpProxies)
+    ? file.httpProxies.filter((p): p is string => typeof p === "string")
+    : [];
+  const primary = String(env.OPENCODE_FREE_HTTP_PROXY ?? file.httpProxy ?? "").trim();
+  const seen = new Set<string>();
+  const pool: string[] = [];
+  for (const raw of [primary, ...envList, ...fileList]) {
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    pool.push(requireProxyUrl(raw));
+  }
+  if (!pool.length) requireProxyUrl(""); // throws the canonical "httpProxy is not set" error
+  return pool;
+}
+
 export function loadConfigFrom(file: ConfigFile, env: NodeJS.ProcessEnv): Config {
   const backoffMs = num(env.OPENCODE_FREE_BACKOFF_MS ?? file.backoffMs, 1000, 0, 60_000);
   const maxBackoffMs = Math.max(
@@ -207,9 +237,11 @@ export function loadConfigFrom(file: ConfigFile, env: NodeJS.ProcessEnv): Config
     num(env.OPENCODE_FREE_MAX_BACKOFF_MS ?? file.maxBackoffMs, 15_000, 0, 120_000)
   );
   const fallbackModel = String(env.OPENCODE_FREE_FALLBACK_MODEL ?? file.fallbackModel ?? "").trim();
+  const httpProxies = buildProxyPool(file, env);
 
   return {
-    httpProxy: requireProxyUrl(env.OPENCODE_FREE_HTTP_PROXY ?? file.httpProxy ?? ""),
+    httpProxy: httpProxies[0],
+    httpProxies,
     maxRetries: num(env.OPENCODE_FREE_MAX_RETRIES ?? file.maxRetries, 8, 0, 100),
     backoffMs,
     maxBackoffMs,

@@ -54,11 +54,12 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "test:e2e": "bun test/e2e.mjs",
-    "ci": "biome ci . && tsc --noEmit -p tsconfig.test.json && vitest run --coverage && bun test/e2e.mjs",
+    "test:e2e": "bun test/e2e.mjs && bun test/cleanup.e2e.mjs",
+    "ci": "biome ci . && tsc --noEmit -p tsconfig.test.json && vitest run --coverage && bun test/e2e.mjs && bun test/cleanup.e2e.mjs",
     "release": "semantic-release",
     "release:dry": "semantic-release --dry-run",
-    "prepare": "git config core.hooksPath .githooks 2>/dev/null || true"
+    "prepare": "git config core.hooksPath .githooks 2>/dev/null || true",
+    "clean-limit": "bun scripts/clean-limit.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",

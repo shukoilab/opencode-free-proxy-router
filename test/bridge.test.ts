@@ -4,6 +4,7 @@ import type { Config } from "../src/config.js";
 
 const cfg: Config = {
   httpProxy: "http://p:1",
+  httpProxies: ["http://p:1"],
   maxRetries: 1,
   backoffMs: 0,
   maxBackoffMs: 0,

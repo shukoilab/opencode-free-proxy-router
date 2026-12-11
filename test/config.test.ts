@@ -116,6 +116,7 @@ describe("loadConfigFrom", () => {
     const cfg = loadConfigFrom({ httpProxy: "http://h:1" }, {});
     expect(cfg).toEqual({
       httpProxy: "http://h:1",
+      httpProxies: ["http://h:1"],
       maxRetries: 8,
       backoffMs: 1000,
       maxBackoffMs: 15000,
@@ -132,6 +133,7 @@ describe("loadConfigFrom", () => {
     );
     expect(cfg).toEqual({
       httpProxy: "http://h:1",
+      httpProxies: ["http://h:1"],
       maxRetries: 3,
       backoffMs: 10,
       maxBackoffMs: 20,
@@ -153,6 +155,7 @@ describe("loadConfigFrom", () => {
     );
     expect(cfg).toEqual({
       httpProxy: "http://env:2",
+      httpProxies: ["http://env:2"],
       maxRetries: 7,
       backoffMs: 5,
       maxBackoffMs: 50,
@@ -160,6 +163,31 @@ describe("loadConfigFrom", () => {
       fallbackModel: "",
       fallbackApiKey: "",
     });
+  });
+
+  it("builds an ordered, deduped proxy pool from the file and env", () => {
+    const cfg = loadConfigFrom(
+      { httpProxy: "http://p1:1", httpProxies: ["http://p1:1", "http://p2:2", "http://p3:3"] },
+      { OPENCODE_FREE_HTTP_PROXIES: "http://p2:2, http://p4:4" }
+    );
+    expect(cfg.httpProxies).toEqual(["http://p1:1", "http://p2:2", "http://p4:4", "http://p3:3"]);
+    expect(cfg.httpProxy).toBe("http://p1:1");
+  });
+
+  it("accepts a pool with no single httpProxy", () => {
+    const cfg = loadConfigFrom({ httpProxies: ["http://p1:1", "http://p2:2"] }, {});
+    expect(cfg.httpProxy).toBe("http://p1:1");
+    expect(cfg.httpProxies).toEqual(["http://p1:1", "http://p2:2"]);
+  });
+
+  it("rejects a malformed proxy-pool entry", () => {
+    expect(() => loadConfigFrom({ httpProxies: ["ftp://bad:21"] }, {})).toThrow(
+      /proxy scheme must be/
+    );
+  });
+
+  it("throws when neither httpProxy nor httpProxies is set", () => {
+    expect(() => loadConfigFrom({}, {})).toThrow(/httpProxy is not set/);
   });
 
   it("reads fallback settings from the file and env", () => {
