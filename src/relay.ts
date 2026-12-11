@@ -393,7 +393,8 @@ export async function relay(
             await served.body?.cancel();
             served = res2;
             console.error(
-              `[free-proxy-router] free tier limited; served the turn via fallback ${cfg.fallbackUrl}`
+              `[free-proxy-router] free tier limited; served the turn via fallback ${cfg.fallbackUrl}` +
+                ` (${String(selected)})`
             );
           } else {
             await res2.body?.cancel();
