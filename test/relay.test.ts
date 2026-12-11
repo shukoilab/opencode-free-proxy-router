@@ -718,10 +718,11 @@ describe("relay", () => {
     expect(rec.status).toBe(429);
     expect(seen).toEqual(["http://p1:1", "https://fb.h/v1/chat/completions", "http://p2:2"]);
     expect(limits).toHaveLength(2); // first proxy pass + the post-fallback pass
-    expect(store.isFallbackBlocked()).toBe(false); // bare 429: retry fallback next turn
+    expect(store.isFallbackBlocked()).toBe(true); // bare 429: short 30s cooldown is recorded
+    expect(store.fallbackBlockedUntil()).toBe(30_000);
   });
 
-  it("blocks the fallback only when the response carries retry-after", async () => {
+  it("honors a fallback retry-after when present", async () => {
     const cfg = {
       ...policy,
       maxRetries: 0,

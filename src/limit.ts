@@ -18,8 +18,11 @@ export interface LimitLock {
   fallbackBlockedUntil: number | null;
 }
 
-/** Fallback lock duration when the upstream gives no usable `retry-after` (24h). */
+/** Default lock duration when the upstream gives no usable `retry-after` (24h). */
 export const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Default fallback cooldown when a 429 carries no usable `retry-after` (30s: record it, but recover fast). */
+export const DEFAULT_FALLBACK_TTL_MS = 30_000;
 
 /** File holding the lock next to the plugin's config (git-ignored runtime artifact). */
 export const LOCK_FILE_NAME = "free-proxy-router.lock";
@@ -183,10 +186,9 @@ export function createLimitStore(path: string = "", now: () => number = Date.now
       state.fallbackBlockedUntil !== null && now() < state.fallbackBlockedUntil,
     fallbackBlockedUntil: () => state.fallbackBlockedUntil,
     blockFallback: (retryAfterMs?: number | null) => {
-      // A 429 without `retry-after` is often transient; blocking for a guessed window is what kept
-      // "Continue" failing after clean-limit. Only a real reset header earns a cooldown.
-      state.fallbackBlockedUntil =
-        typeof retryAfterMs === "number" && retryAfterMs > 0 ? now() + retryAfterMs : null;
+      // Always record the fallback limit so the lock reflects it; a bare 429 gets a short 30s cooldown
+      // instead of the old 5-minute guess, so Continue recovers quickly while a hot loop is still damped.
+      state.fallbackBlockedUntil = now() + Math.max(1, retryAfterMs ?? DEFAULT_FALLBACK_TTL_MS);
       writeLock(path, state);
       return state.fallbackBlockedUntil;
     },
