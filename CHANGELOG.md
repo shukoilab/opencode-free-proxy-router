@@ -1,3 +1,10 @@
+# [1.8.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.7.1...v1.8.0) (2026-12-11)
+
+
+### Features
+
+* **fallback:** adapt reasoning fields to the selected fallback model ([4b27e08](https://github.com/shukoilab/opencode-free-proxy-router/commit/4b27e08faca3c73e8fc2634a8ff6e520156c6051))
+
 ## [1.7.1](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.7.0...v1.7.1) (2026-12-11)
 
 
