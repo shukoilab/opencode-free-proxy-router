@@ -1,3 +1,10 @@
+## [1.6.1](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.6.0...v1.6.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **relay:** log the selected fallback model ([cb55e34](https://github.com/shukoilab/opencode-free-proxy-router/commit/cb55e3424f350b65086c78831459058756af1da6))
+
 # [1.6.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.5.0...v1.6.0) (2026-12-11)
 
 
