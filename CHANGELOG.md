@@ -1,3 +1,10 @@
+# [1.5.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.4.0...v1.5.0) (2026-12-11)
+
+
+### Features
+
+* **lock:** persist proxy cursor and fallback cooldown across turns ([1d6a23f](https://github.com/shukoilab/opencode-free-proxy-router/commit/1d6a23f32709a682a11933c133aff6d2ac0e4898))
+
 # [1.4.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.3.0...v1.4.0) (2026-12-11)
 
 
