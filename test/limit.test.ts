@@ -109,6 +109,28 @@ describe("createLimitStore (in-memory)", () => {
     expect(s.proxyIndex()).toBe(0);
   });
 
+  it("preserves the cursor and fallback cooldown when resetHunt is false", () => {
+    let t = 0;
+    const s = createLimitStore("", () => t);
+    s.lock(1000, t);
+    s.setProxyIndex(3);
+    s.blockFallback(10_000);
+    t = 5000; // lock expired
+    s.lock(1000, t, false);
+    expect(s.proxyIndex()).toBe(3);
+    expect(s.isFallbackBlocked()).toBe(true);
+  });
+
+  it("exposes the raw cursor after the lock expires", () => {
+    let t = 0;
+    const s = createLimitStore("", () => t);
+    s.lock(1000, t);
+    s.setProxyIndex(2);
+    t = 5000;
+    expect(s.isLocked(t)).toBe(false);
+    expect(s.proxyIndex()).toBe(2);
+  });
+
   it("wraps the proxy cursor modulo the pool size", () => {
     const s = createLimitStore("", () => 0);
     s.lock(1000, 0);

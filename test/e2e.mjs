@@ -12,6 +12,7 @@ import { gzipSync } from "node:zlib";
  */
 
 const PLUGIN_PATH = process.env.PLUGIN_PATH || new URL("../index.ts", import.meta.url).pathname;
+const ALWAYS_ON = process.env.FPR_ALWAYS_ON === "1";
 const results = [];
 const assert = (name, cond, extra = "") => {
   results.push({ name, ok: !!cond, extra });
@@ -100,6 +101,7 @@ process.env.OPENCODE_FREE_HTTP_PROXY = `http://u:p@127.0.0.1:${proxy.address().p
 process.env.OPENCODE_FREE_MAX_RETRIES = "3";
 process.env.OPENCODE_FREE_BACKOFF_MS = "1";
 process.env.OPENCODE_FREE_MAX_BACKOFF_MS = "50";
+process.env.OPENCODE_FREE_ALWAYS_ON_PROXY = ALWAYS_ON ? "1" : "0";
 
 const tmpXdg = mkdtempSync(join(tmpdir(), "fpr-e2e-"));
 process.env.XDG_CONFIG_HOME = tmpXdg;
@@ -144,12 +146,24 @@ const direct = {
   model: { id: "iceman-free" },
 };
 route.cb(direct);
-assert(
-  "free model direct while unlocked",
-  direct.baseURL === `${upBase}/inference/openai/v1`,
-  direct.baseURL
-);
-assert("free model unlocked: no target header", direct.headers["x-fpr-target"] === undefined);
+if (ALWAYS_ON) {
+  assert(
+    "free model -> bridge while unlocked (always-on)",
+    /^http:\/\/127\.0\.0\.1:\d+$/.test(direct.baseURL),
+    direct.baseURL
+  );
+  assert(
+    "free model unlocked always-on records target",
+    direct.headers["x-fpr-target"] === `${upBase}/inference/openai/v1`
+  );
+} else {
+  assert(
+    "free model direct while unlocked",
+    direct.baseURL === `${upBase}/inference/openai/v1`,
+    direct.baseURL
+  );
+  assert("free model unlocked: no target header", direct.headers["x-fpr-target"] === undefined);
+}
 
 // --- a direct 429 triggers the retry hook: it locks and forces a retry ---
 const retryCtx = {
@@ -157,7 +171,11 @@ const retryCtx = {
   error: { status: 429, response: { body: '{"error":"FreeUsageLimitError"}' } },
 };
 retryHook.cb(retryCtx);
-assert("retry hook forces retry", retryCtx.decision?.retry === true);
+if (ALWAYS_ON) {
+  assert("retry hook does not force a retry in always-on", retryCtx.decision === undefined);
+} else {
+  assert("retry hook forces retry", retryCtx.decision?.retry === true);
+}
 assert("retry hook locks", existsSync(join(tmpXdg, "opencode", "free-proxy-router.lock")));
 
 // --- now that the lock is held, the SAME free model routes to the bridge ---

@@ -124,7 +124,50 @@ describe("loadConfigFrom", () => {
       fallbackModel: "",
       fallbackApiKey: "",
       rankingUrl: "https://models.dev/models.json?type=all",
+      alwaysOnProxy: false,
+      proxyError: "",
     });
+  });
+
+  it("defaults alwaysOnProxy to false", () => {
+    expect(loadConfigFrom({ httpProxy: "http://h:1" }, {}).alwaysOnProxy).toBe(false);
+  });
+
+  it("reads alwaysOnProxy from the file and lets env override it", () => {
+    expect(loadConfigFrom({ httpProxy: "http://h:1", alwaysOnProxy: true }, {}).alwaysOnProxy).toBe(
+      true
+    );
+    expect(
+      loadConfigFrom(
+        { httpProxy: "http://h:1", alwaysOnProxy: false },
+        { OPENCODE_FREE_ALWAYS_ON_PROXY: "true" }
+      ).alwaysOnProxy
+    ).toBe(true);
+  });
+
+  it("accepts an explicit false value from env", () => {
+    expect(
+      loadConfigFrom(
+        { httpProxy: "http://h:1", alwaysOnProxy: true },
+        { OPENCODE_FREE_ALWAYS_ON_PROXY: "false" }
+      ).alwaysOnProxy
+    ).toBe(false);
+  });
+
+  it("rejects an invalid alwaysOnProxy value", () => {
+    expect(() =>
+      loadConfigFrom({ httpProxy: "http://h:1" }, { OPENCODE_FREE_ALWAYS_ON_PROXY: "maybe" })
+    ).toThrow(/alwaysOnProxy must be a boolean/);
+    expect(() =>
+      loadConfigFrom({ httpProxy: "http://h:1", alwaysOnProxy: 1 as never }, {})
+    ).toThrow(/alwaysOnProxy must be a boolean/);
+  });
+
+  it("returns an empty pool instead of throwing when alwaysOnProxy has no proxy", () => {
+    const cfg = loadConfigFrom({ alwaysOnProxy: true }, {});
+    expect(cfg.alwaysOnProxy).toBe(true);
+    expect(cfg.httpProxies).toEqual([]);
+    expect(cfg.proxyError).toMatch(/httpProxy is not set/);
   });
 
   it("reads values from the file", () => {
@@ -142,6 +185,8 @@ describe("loadConfigFrom", () => {
       fallbackModel: "",
       fallbackApiKey: "",
       rankingUrl: "https://models.dev/models.json?type=all",
+      alwaysOnProxy: false,
+      proxyError: "",
     });
   });
 
@@ -165,6 +210,8 @@ describe("loadConfigFrom", () => {
       fallbackModel: "",
       fallbackApiKey: "",
       rankingUrl: "https://models.dev/models.json?type=all",
+      alwaysOnProxy: false,
+      proxyError: "",
     });
   });
 
@@ -325,6 +372,7 @@ describe("bootstrapConfigFile", () => {
       maxRetries: 10,
       backoffMs: 1000,
       maxBackoffMs: 15000,
+      alwaysOnProxy: false,
     });
   });
 

@@ -88,6 +88,30 @@ describe("makeHook", () => {
     expect(req.baseURL).toBe("http://127.0.0.1:9999");
     expect(req.headers[TARGET_HEADER]).toBe("https://api.h/v1");
   });
+
+  it("routes an unlocked free model to the bridge when alwaysOnProxy is true", () => {
+    const req = makeReq({ model: { id: "iceman-free" }, baseURL: "https://api.h/v1/" });
+    makeHook(
+      () => "http://127.0.0.1:9999",
+      storeAt(0, false),
+      () => 0,
+      true
+    )(req);
+    expect(req.baseURL).toBe("http://127.0.0.1:9999");
+    expect(req.headers[TARGET_HEADER]).toBe("https://api.h/v1");
+  });
+
+  it("still leaves paid models direct when alwaysOnProxy is true", () => {
+    const req = makeReq({ model: { id: "kimi-k3.1-pro" } });
+    makeHook(
+      () => "http://127.0.0.1:9999",
+      storeAt(0, false),
+      () => 0,
+      true
+    )(req);
+    expect(req.baseURL).toBe("https://opencode.ai/inference/openai/v1");
+    expect(req.headers[TARGET_HEADER]).toBeUndefined();
+  });
 });
 
 describe("makeRetryHook", () => {
@@ -119,6 +143,16 @@ describe("makeRetryHook", () => {
     makeRetryHook(store, () => 1000)(ctx);
     expect(store.isLocked(1000)).toBe(true);
     expect(ctx.decision).toEqual({ retry: true, delay: 0 });
+  });
+
+  it("records the reset without forcing a retry when alwaysOnProxy is true", () => {
+    const store = storeAt(1000, false);
+    store.setProxyIndex(2);
+    const ctx = retryCtx();
+    makeRetryHook(store, () => 1000, true)(ctx);
+    expect(store.isLocked(1000)).toBe(true);
+    expect(store.proxyIndex()).toBe(2); // hunt state preserved
+    expect(ctx.decision).toBeUndefined(); // relay already owns retries
   });
 
   it("detects the FreeUsageLimitError body even without a 429 status", () => {
@@ -183,12 +217,84 @@ describe("activate", () => {
         fallbackModel: "",
         fallbackApiKey: "",
         rankingUrl: "",
+        alwaysOnProxy: false,
+        proxyError: "",
       },
       storeAt(0, false)
     );
     expect(registered).toEqual(["model.request", "retry"]);
     await cleanup();
     expect(dispose).toHaveBeenCalledTimes(2);
+  });
+
+  it("registers both hooks in normal always-on mode", async () => {
+    const registered: string[] = [];
+    const ctx: PluginCtx = {
+      session: {
+        hook: async (name) => {
+          registered.push(name);
+          return { dispose: vi.fn() };
+        },
+      },
+    };
+    const cleanup = await activate(
+      ctx,
+      {
+        httpProxy: "http://p:1",
+        httpProxies: ["http://p:1"],
+        maxRetries: 1,
+        backoffMs: 0,
+        maxBackoffMs: 0,
+        fallbackUrl: "",
+        fallbackModel: "",
+        fallbackApiKey: "",
+        rankingUrl: "",
+        alwaysOnProxy: true,
+        proxyError: "",
+      },
+      storeAt(0, false)
+    );
+    expect(registered).toEqual(["model.request", "retry"]);
+    await cleanup();
+  });
+
+  it("fails closed with a 503 bridge when alwaysOnProxy has no proxy", async () => {
+    const hooks: Record<string, (value: never) => void> = {};
+    const dispose = vi.fn();
+    const ctx: PluginCtx = {
+      session: {
+        hook: async (name, fn) => {
+          hooks[name] = fn as (value: never) => void;
+          return { dispose };
+        },
+      },
+    };
+    const cleanup = await activate(
+      ctx,
+      {
+        httpProxy: "",
+        httpProxies: [],
+        maxRetries: 1,
+        backoffMs: 0,
+        maxBackoffMs: 0,
+        fallbackUrl: "",
+        fallbackModel: "",
+        fallbackApiKey: "",
+        rankingUrl: "",
+        alwaysOnProxy: true,
+        proxyError: "no proxy",
+      },
+      storeAt(0, false)
+    );
+    expect(Object.keys(hooks)).toEqual(["model.request"]);
+    const req = makeReq({ model: { id: "x-free" } });
+    hooks["model.request"](req as never);
+    expect(req.baseURL).toMatch(/^http:\/\/127\.0\.0\.1:/);
+    const response = await fetch(req.baseURL as string, { method: "POST" });
+    expect(response.status).toBe(503);
+    expect(await response.text()).toContain("proxy_unconfigured");
+    await cleanup();
+    expect(dispose).toHaveBeenCalledTimes(1);
   });
 
   it("locks the store when a proxied request hits the limit (onLimit wiring)", async () => {

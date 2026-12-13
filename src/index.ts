@@ -39,24 +39,25 @@ export interface PluginCtx {
 const MAX_FORCED_ATTEMPTS = 4;
 
 /**
- * @purpose Build the `model.request` hook that routes free models to the bridge only while limited.
+ * @purpose Build the `model.request` hook that routes free models to the bridge while limited or always.
  * @rationale Registered provider-scoped for "opencode"; opencode swaps the model's api.baseURL to whatever
- * `baseURL` the hook sets. A `-free` model goes direct by default and is diverted to the proxy only while the
- * rate-limit lock is active — so the proxy is used exactly when the direct IP is blocked, no sooner.
- * @invariants Pure; mutates only the passed request. Clears an expired lock. No-op otherwise unless the model
- * id ends with "-free", a bridge URL exists, and the lock is currently held.
+ * `baseURL` the hook sets. By default a `-free` model goes direct until the rate-limit lock is active. With
+ * `alwaysOnProxy`, every free model is diverted even before a limit; paid models are never touched.
+ * @invariants Pure; mutates only the passed request. In default mode clears an expired lock; in always mode the
+ * stored proxy cursor/fallback cooldown survives. No-op unless the model id ends "-free" and a bridge exists.
  */
 export function makeHook(
   getBridgeBaseURL: () => string | null,
   store: LimitStore,
-  now: () => number = Date.now
+  now: () => number = Date.now,
+  alwaysOnProxy = false
 ) {
   return (req: ModelRequest): void => {
     const bridge = getBridgeBaseURL();
     if (!bridge || !req.baseURL) return;
     if (!req.model?.id?.endsWith("-free")) return;
 
-    if (!store.isLocked(now())) {
+    if (!alwaysOnProxy && !store.isLocked(now())) {
       // Lock absent or expired: drop a stale expired lock and let this request go direct.
       if (store.snapshot().resetAt !== null) store.clear();
       return;
@@ -71,15 +72,24 @@ export function makeHook(
  * @purpose Build the `retry` hook that detects the free-tier limit and switches to the proxy (once).
  * @rationale A 429 is the moment we learn the current path is limited: take the lock until the reset opencode
  * parsed (`retryAfterMs`, else the default TTL) and force exactly one retry, which re-enters `model.request`
- * and — now that the lock is held — routes through the proxy. If the lock is ALREADY held, this 429 arrived on
- * the PROXY path and the proxy was still limited, so forcing another round is futile; opencode's own retry
- * decision is left untouched and it surfaces the error.
+ * and — now that the lock is held — routes through the proxy. In always-on mode the request was already on the
+ * proxy path, so the hook records the reset but never forces another round (relay owns retries/fallback).
  * @invariants Never throws; only acts on a limit response; does not overwrite an existing lock (relay keeps the
- * precise reset there); forces at most one direct->proxy retry per limit window.
+ * precise reset there); forces at most one direct->proxy retry per limit window when not always-on.
  */
-export function makeRetryHook(store: LimitStore, now: () => number = Date.now) {
+export function makeRetryHook(
+  store: LimitStore,
+  now: () => number = Date.now,
+  alwaysOnProxy = false
+) {
   return (ctx: RetryContext): void => {
     if (!isLimitResponse(ctx.error.status ?? 0, ctx.error.response?.body)) return;
+
+    if (alwaysOnProxy) {
+      // The bridge already tried the pool and fallback; preserve the hunt state and surface the error.
+      store.lock(ctx.error.retryAfterMs, now(), false);
+      return;
+    }
 
     // Already locked => we are on the proxy path and it is also limited. Do not force another round; leave
     // opencode's own retry decision untouched (it may still retry on its schedule, then surface the error).
@@ -104,12 +114,17 @@ function defaultStore(): LimitStore {
 
 /**
  * @purpose Build the observer the bridge calls when a proxied request hits the limit.
- * @rationale Keeps the lock fresh with the real reset time seen on the proxy path (relay reads retry-after).
- * @invariants Takes/extend the lock for `retryAfterMs` (or the default TTL when null).
+ * @rationale Keeps the lock fresh with the real reset time seen on the proxy path; in always-on mode the hunt
+ * cursor and fallback cooldown are preserved instead of being reset with the lock window.
+ * @invariants Takes/extends the lock for `retryAfterMs` (or the default TTL when null).
  */
-export function makeLimitObserver(store: LimitStore, now: () => number = Date.now) {
+export function makeLimitObserver(
+  store: LimitStore,
+  now: () => number = Date.now,
+  alwaysOnProxy = false
+) {
   return (retryAfterMs: number | null): void => {
-    store.lock(retryAfterMs ?? undefined, now());
+    store.lock(retryAfterMs ?? undefined, now(), !alwaysOnProxy);
   };
 }
 
@@ -126,18 +141,58 @@ export async function activate(
   store: LimitStore = defaultStore(),
   now: () => number = Date.now
 ): Promise<() => Promise<void>> {
-  const { baseURL, close } = await startBridge(cfg, makeLimitObserver(store, now), store);
+  if (cfg.alwaysOnProxy && cfg.httpProxies.length === 0) {
+    // Fail closed: route free models to a loopback bridge that refuses to relay, never to the direct upstream.
+    console.error(
+      "[free-proxy-router] always-on proxy is enabled but no usable proxy is configured; free models will receive 503"
+    );
+    const { baseURL, close } = await startBridge(cfg, undefined, store, async (_req, res) => {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "alwaysOnProxy is enabled but no proxy is configured.",
+            type: "proxy_unconfigured",
+          },
+        })
+      );
+    });
+    const route = await ctx.session.hook(
+      "model.request",
+      makeHook(() => baseURL, store, now, true) as (c: unknown) => void,
+      { providerID: "opencode" }
+    );
+    return async () => {
+      await route.dispose();
+      close();
+    };
+  }
+
+  if (cfg.alwaysOnProxy) {
+    console.error(
+      "[free-proxy-router] always-on proxy: *-free requests are bridged before any limit"
+    );
+  }
+  const { baseURL, close } = await startBridge(
+    cfg,
+    makeLimitObserver(store, now, cfg.alwaysOnProxy),
+    store
+  );
 
   const route = await ctx.session.hook(
     "model.request",
-    makeHook(() => baseURL, store, now) as (c: unknown) => void,
+    makeHook(() => baseURL, store, now, cfg.alwaysOnProxy) as (c: unknown) => void,
     {
       providerID: "opencode",
     }
   );
-  const retry = await ctx.session.hook("retry", makeRetryHook(store, now) as (c: unknown) => void, {
-    providerID: "opencode",
-  });
+  const retry = await ctx.session.hook(
+    "retry",
+    makeRetryHook(store, now, cfg.alwaysOnProxy) as (c: unknown) => void,
+    {
+      providerID: "opencode",
+    }
+  );
 
   return async () => {
     await route.dispose();

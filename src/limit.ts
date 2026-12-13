@@ -77,10 +77,10 @@ export interface LimitStore {
   /** Milliseconds until reset (0 when unlocked). */
   remainingMs(nowMs?: number): number;
   /** Take/extend the lock for `ttlMs` from `nowMs` (or the default TTL). Returns the new resetAt. */
-  lock(ttlMs?: number, nowMs?: number): number;
+  lock(ttlMs?: number, nowMs?: number, resetHunt?: boolean): number;
   /** Drop the lock (used when an expired lock is observed). */
   clear(): void;
-  /** Next proxy-pool entry to start from (0 when unlocked). */
+  /** Next proxy-pool entry to start from; survives lock expiry so always-on mode keeps the learned cursor. */
   proxyIndex(): number;
   /** Persist the proxy entry that should be tried first on the next turn. */
   setProxyIndex(index: number): void;
@@ -157,9 +157,10 @@ export function createLimitStore(path: string = "", now: () => number = Date.now
     path,
     isLocked: (nowMs: number = now()) => locked(nowMs),
     remainingMs,
-    lock: (ttlMs: number = DEFAULT_TTL_MS, nowMs: number = now()) => {
-      // A fresh window starts a fresh hunt; extending an active window keeps the learned proxy/fallback state.
-      if (!locked(nowMs)) {
+    lock: (ttlMs: number = DEFAULT_TTL_MS, nowMs: number = now(), resetHunt = true) => {
+      // A fresh window starts a fresh hunt by default; always-on mode passes false so the cursor/cooldown
+      // survive a new upstream window. Extending an active window always preserves them.
+      if (!locked(nowMs) && resetHunt) {
         state.proxyIndex = 0;
         state.fallbackBlockedUntil = null;
       }
@@ -171,7 +172,7 @@ export function createLimitStore(path: string = "", now: () => number = Date.now
       state = { resetAt: null, proxyIndex: 0, fallbackBlockedUntil: null };
       writeLock(path, state);
     },
-    proxyIndex: () => (locked() ? state.proxyIndex : 0),
+    proxyIndex: () => state.proxyIndex,
     setProxyIndex: (index: number) => {
       state.proxyIndex = Number.isFinite(index) && index >= 0 ? Math.trunc(index) : 0;
       writeLock(path, state);

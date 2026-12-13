@@ -13,6 +13,10 @@ export interface Config {
   maxRetries: number;
   backoffMs: number;
   maxBackoffMs: number;
+  /** Route every `*-free` request through the proxy even before a limit is seen. */
+  alwaysOnProxy: boolean;
+  /** Why the proxy pool is empty while alwaysOnProxy is on (fail-closed mode); empty otherwise. */
+  proxyError: string;
   /** OpenAI-compatible base URL used when the free upstream is rate-limited; empty disables fallback. */
   fallbackUrl: string;
   /** Model id sent to the fallback base URL; required when fallbackUrl is set. "auto" ranks the provider's free models. */
@@ -30,6 +34,7 @@ export interface ConfigFile {
   maxRetries?: number;
   backoffMs?: number;
   maxBackoffMs?: number;
+  alwaysOnProxy?: boolean;
   fallbackUrl?: string;
   fallbackModel?: string;
   fallbackApiKey?: string;
@@ -58,6 +63,7 @@ const CONFIG_TEMPLATE: ConfigFile = {
   maxRetries: 10,
   backoffMs: 1000,
   maxBackoffMs: 15000,
+  alwaysOnProxy: false,
 };
 
 /**
@@ -209,12 +215,6 @@ export function bootstrapConfigFile(
 }
 
 /**
- * @purpose Merge a parsed config file with OPENCODE_FREE_* env overrides and validate the result.
- * @rationale Proxy and retry policy are operational values, so they stay external and env-overridable.
- * @throws Error on a missing/malformed proxy URL, a non-numeric value, or out-of-range bounds.
- * @invariants Env wins over file over defaults; numeric values are clamped; maxBackoffMs >= backoffMs.
- */
-/**
  * @purpose Build the ordered proxy pool: the single primary plus `httpProxies` (file or env), deduped.
  * @rationale Hunt works by moving to the next entry on a limit/transport failure, so order is meaningful;
  * duplicates would waste attempts on the same exit.
@@ -241,6 +241,26 @@ function buildProxyPool(file: ConfigFile, env: NodeJS.ProcessEnv): string[] {
   return pool;
 }
 
+function parseBool(raw: unknown, fallback: boolean, label: string): boolean {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw !== "string") {
+    throw new Error(`[free-proxy-router] FATAL: ${label} must be a boolean.`);
+  }
+  const value = raw.trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(value)) return true;
+  if (["0", "false", "no", "off"].includes(value)) return false;
+  throw new Error(`[free-proxy-router] FATAL: ${label} must be a boolean (got ${raw}).`);
+}
+
+/**
+ * @purpose Merge a parsed config file with OPENCODE_FREE_* env overrides and validate the result.
+ * @rationale Proxy and retry policy are operational values, so they stay external and env-overridable.
+ * @throws Error on a missing/malformed proxy URL, a non-numeric value, or out-of-range bounds, unless
+ * `alwaysOnProxy` is on — then an empty/broken pool is returned with `proxyError` so the caller can fail
+ * closed instead of leaking free requests direct.
+ * @invariants Env wins over file over defaults; numeric values are clamped; maxBackoffMs >= backoffMs.
+ */
 export function loadConfigFrom(file: ConfigFile, env: NodeJS.ProcessEnv): Config {
   const backoffMs = num(env.OPENCODE_FREE_BACKOFF_MS ?? file.backoffMs, 1000, 0, 60_000);
   const maxBackoffMs = Math.max(
@@ -248,11 +268,25 @@ export function loadConfigFrom(file: ConfigFile, env: NodeJS.ProcessEnv): Config
     num(env.OPENCODE_FREE_MAX_BACKOFF_MS ?? file.maxBackoffMs, 15_000, 0, 120_000)
   );
   const fallbackModel = String(env.OPENCODE_FREE_FALLBACK_MODEL ?? file.fallbackModel ?? "").trim();
-  const httpProxies = buildProxyPool(file, env);
+  const alwaysOnProxy = parseBool(
+    env.OPENCODE_FREE_ALWAYS_ON_PROXY ?? file.alwaysOnProxy,
+    false,
+    "alwaysOnProxy"
+  );
+  let httpProxies: string[] = [];
+  let proxyError = "";
+  try {
+    httpProxies = buildProxyPool(file, env);
+  } catch (err) {
+    if (!alwaysOnProxy) throw err;
+    proxyError = String(err);
+  }
 
   return {
-    httpProxy: httpProxies[0],
+    httpProxy: httpProxies[0] ?? "",
     httpProxies,
+    alwaysOnProxy,
+    proxyError,
     maxRetries: num(env.OPENCODE_FREE_MAX_RETRIES ?? file.maxRetries, 8, 0, 100),
     backoffMs,
     maxBackoffMs,

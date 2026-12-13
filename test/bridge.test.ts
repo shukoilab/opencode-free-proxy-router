@@ -12,6 +12,8 @@ const cfg: Config = {
   fallbackModel: "",
   fallbackApiKey: "",
   rankingUrl: "",
+  alwaysOnProxy: false,
+  proxyError: "",
 };
 
 describe("formatBaseURL", () => {

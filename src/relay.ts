@@ -51,6 +51,8 @@ export interface ProxyPolicy {
   fallbackApiKey?: string;
   /** Benchmark catalog for `fallbackModel: "auto"`. */
   rankingUrl?: string;
+  /** Route every attempt, including the fallback, through the proxy. */
+  alwaysOnProxy?: boolean;
 }
 
 /**
@@ -77,6 +79,16 @@ export function renderProxyUrl(raw: string): string {
   if (!raw.includes(TIMESTAMP_TOKEN)) return raw;
   lastTimestamp = Math.max(Date.now(), lastTimestamp + 1);
   return raw.replaceAll(TIMESTAMP_TOKEN, String(lastTimestamp));
+}
+
+/**
+ * @purpose Pick the proxy for a fallback request when strict always-on mode is enabled.
+ * @returns The rendered proxy URL, or undefined when direct is allowed (flag off) or the pool is empty.
+ * @invariants Never returns a direct path while `alwaysOnProxy` is true and the pool has an entry.
+ */
+function fallbackProxy(cfg: ProxyPolicy, pool: string[], store?: LimitStore): string | undefined {
+  if (!cfg.alwaysOnProxy || !pool.length) return undefined;
+  return renderProxyUrl(pool[(store?.proxyIndex() ?? 0) % pool.length]);
 }
 
 /**
@@ -387,43 +399,48 @@ export async function relay(
         selection?.supportedParameters ?? []
       );
       if (fallback) {
-        try {
-          const res2 = await fetchFn(fallback.url, {
-            method: "POST",
-            headers: fallback.headers,
-            body: fallback.body,
-            signal: abort.signal,
-          });
-          if (res2.ok) {
-            await served.body?.cancel();
-            served = res2;
-            console.error(
-              `[free-proxy-router] free tier limited; served the turn via fallback ${cfg.fallbackUrl}` +
-                ` (${String(selection?.model)})`
-            );
-          } else {
-            await res2.body?.cancel();
-            if (isLimitResponse(res2.status)) {
-              store?.blockFallback(parseRetryAfter(res2.headers.get("retry-after"), Date.now()));
-              // Fallback is also limited: retry the proxy path from the next pool entry, once.
-              if (pool.length > 1) {
-                served = await proxyFetch(
-                  upstreamUrl,
-                  proxyInit(),
-                  cfg,
-                  abort.signal,
-                  fetchFn,
-                  store
-                );
-                if (onLimit && isLimitResponse(served.status)) {
-                  onLimit(parseRetryAfter(served.headers.get("retry-after"), Date.now()));
+        const fbProxy = fallbackProxy(cfg, pool, store);
+        const canReach = !cfg.alwaysOnProxy || !!fbProxy;
+        if (canReach) {
+          try {
+            const res2 = await fetchFn(fallback.url, {
+              method: "POST",
+              headers: fbProxy ? { ...fallback.headers, connection: "close" } : fallback.headers,
+              body: fallback.body,
+              signal: abort.signal,
+              ...(fbProxy ? { proxy: fbProxy, keepalive: false } : {}),
+            } as RequestInit & { proxy?: string });
+            if (res2.ok) {
+              await served.body?.cancel();
+              served = res2;
+              console.error(
+                `[free-proxy-router] free tier limited; served the turn via fallback ${cfg.fallbackUrl}` +
+                  ` (${String(selection?.model)})`
+              );
+            } else {
+              await res2.body?.cancel();
+              if (isLimitResponse(res2.status)) {
+                store?.blockFallback(parseRetryAfter(res2.headers.get("retry-after"), Date.now()));
+                // Fallback is also limited: retry the proxy path from the next pool entry, once.
+                if (pool.length > 1) {
+                  served = await proxyFetch(
+                    upstreamUrl,
+                    proxyInit(),
+                    cfg,
+                    abort.signal,
+                    fetchFn,
+                    store
+                  );
+                  if (onLimit && isLimitResponse(served.status)) {
+                    onLimit(parseRetryAfter(served.headers.get("retry-after"), Date.now()));
+                  }
                 }
               }
             }
+          } catch (err) {
+            if (abort.signal.aborted) throw err;
+            // Fallback is best-effort; surface the original limit if it fails.
           }
-        } catch (err) {
-          if (abort.signal.aborted) throw err;
-          // Fallback is best-effort; surface the original limit if it fails.
         }
       }
     }

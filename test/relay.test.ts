@@ -875,6 +875,65 @@ describe("relay", () => {
     expect(fallbackCalls).toBe(0);
   });
 
+  it("sends the fallback through the proxy in always-on mode", async () => {
+    const cfg = {
+      ...policy,
+      maxRetries: 0,
+      httpProxies: ["http://p1:1", "http://p2:2"],
+      alwaysOnProxy: true,
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "m",
+    };
+    const store = createLimitStore("", () => 0);
+    store.lock(60_000, 0);
+    const fallbackInits: Array<RequestInit & { proxy?: string }> = [];
+    const fetchFn: FetchFn = async (url, init) => {
+      if (url.startsWith("https://fb.h/")) {
+        fallbackInits.push(init as RequestInit & { proxy?: string });
+        return new Response("ok", { status: 200 });
+      }
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      cfg,
+      fetchFn,
+      undefined,
+      store
+    );
+    expect(rec.status).toBe(200);
+    expect(fallbackInits[0].proxy).toBe("http://p2:2");
+    expect(fallbackInits[0].keepalive).toBe(false);
+  });
+
+  it("does not send the fallback direct when always-on has no pool entry", async () => {
+    const cfg = {
+      ...policy,
+      maxRetries: 0,
+      httpProxy: "",
+      httpProxies: [],
+      alwaysOnProxy: true,
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "m",
+    };
+    let fallbackCalls = 0;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) fallbackCalls += 1;
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      cfg,
+      fetchFn
+    );
+    expect(rec.status).toBe(429);
+    expect(fallbackCalls).toBe(0);
+  });
+
   it("surfaces the original 429 when the fallback answers non-2xx", async () => {
     const fb = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" };
     const fetchFn: FetchFn = async (url) =>

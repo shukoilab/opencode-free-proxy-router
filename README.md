@@ -66,6 +66,7 @@ These match opencode's own config dir on each platform. Fill in `httpProxy` and 
 | -------------- | ------------------------------ | ------- | ------------------------------------------------- |
 | `httpProxy`    | `OPENCODE_FREE_HTTP_PROXY`     | —       | Primary HTTP/HTTPS proxy URL; `{timestamp}` expands per attempt. **Required** unless `httpProxies` is set. |
 | `httpProxies`  | `OPENCODE_FREE_HTTP_PROXIES`   | —       | Ordered proxy pool (comma-separated env). Each attempt hunts the next entry. |
+| `alwaysOnProxy`| `OPENCODE_FREE_ALWAYS_ON_PROXY`| `false` | Route every `*-free` request through the proxy before any limit is seen. |
 | `maxRetries`   | `OPENCODE_FREE_MAX_RETRIES`    | `8`     | Extra attempts after the first failure.           |
 | `backoffMs`    | `OPENCODE_FREE_BACKOFF_MS`     | `1000`  | Base delay for transport-error backoff (ms).      |
 | `maxBackoffMs` | `OPENCODE_FREE_MAX_BACKOFF_MS` | `15000` | Cap for transport-error backoff (ms).             |
@@ -107,6 +108,21 @@ A URL without the placeholder is used verbatim.
 The primary is always entry 0; duplicates are dropped. Each entry supports `{timestamp}` independently. If the pool is exhausted the normal limit/fallback path applies. Keep entries within a provider that rotates the egress address on its own (`http://bk:…@207.180.19.94:8888` in this setup) instead of hammering a metered pool.
 
 The lock file persists the hunt across turns: `{ "resetAt", "proxyIndex", "fallbackBlockedUntil" }`. `429`/transport failures advance `proxyIndex`, a working entry is pinned, and a new limit window resets the cursor — so a dead proxy is not retried first on every turn.
+
+### Always-on proxy
+
+```json
+{ "alwaysOnProxy": true }
+```
+
+With the flag on, every `*-free` request is bridged **before** a limit is known; the direct upstream is never
+used for those models. Paid models remain untouched. The proxy cursor and fallback cooldown persist across
+upstream lock windows, so the hunt does not forget a working/dead entry. The retry hook records the reset but
+does not force an extra round — the bridge already owns proxy-pool retries and fallback.
+
+The fallback request also goes through the proxy pool while the flag is on, so strict mode has no direct
+provider call. If the flag is on and no usable `httpProxy`/`httpProxies` exists, the bridge fails closed with
+`503 proxy_unconfigured` instead of silently going direct.
 
 ### Fallback state machine
 
