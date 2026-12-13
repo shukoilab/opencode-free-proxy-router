@@ -1,3 +1,10 @@
+# [1.9.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.8.0...v1.9.0) (2026-12-13)
+
+
+### Features
+
+* **proxy:** always-on routing for free models ([9c02c3f](https://github.com/shukoilab/opencode-free-proxy-router/commit/9c02c3fddc9b8583b70dfb8696086e0dfe75be29))
+
 # [1.8.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.7.1...v1.8.0) (2026-12-11)
 
 
