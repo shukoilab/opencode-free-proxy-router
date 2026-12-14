@@ -1,3 +1,15 @@
+# [1.10.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.9.0...v1.10.0) (2026-12-14)
+
+
+### Bug Fixes
+
+* **relay:** hunt a single rotating proxy URL before the fallback ([53973cf](https://github.com/shukoilab/opencode-free-proxy-router/commit/53973cfd3224645fec8ac7fb008c9c32c16ae015))
+
+
+### Features
+
+* **commands:** run the fpr commands inside the plugin, with no model turn ([5ec0b7f](https://github.com/shukoilab/opencode-free-proxy-router/commit/5ec0b7fd6c1a53c0f4976ad3df76ca37b3c55a84))
+
 # [1.9.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.8.0...v1.9.0) (2026-12-13)
 
 
