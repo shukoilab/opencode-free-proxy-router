@@ -161,7 +161,9 @@ describe("proxyFetch", () => {
     expect(proxies[0]).not.toBe(proxies[1]);
   });
 
-  it("returns immediately on 429 when a fallback is configured (no proxy retry burn)", async () => {
+  // Regression: a fallback used to short-circuit the single-URL pool after one 429, so a rotating proxy
+  // entry that hands out a fresh exit IP per connection was tried exactly once and every later turn lost.
+  it("keeps hunting a single-URL pool on 429 even when a fallback is configured", async () => {
     const { fn, calls } = fakeFetch([async () => json(429), async () => json(200)]);
     const r = await proxyFetch(
       "http://u",
@@ -170,8 +172,21 @@ describe("proxyFetch", () => {
       new AbortController().signal,
       fn
     );
+    expect(r.status).toBe(200);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("gives up on a single-URL pool only after the retry budget is spent", async () => {
+    const { fn, calls } = fakeFetch([async () => json(429)]);
+    const r = await proxyFetch(
+      "http://u",
+      { method: "POST", headers: {} },
+      { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" },
+      new AbortController().signal,
+      fn
+    );
     expect(r.status).toBe(429);
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(policy.maxRetries + 1);
   });
 
   it("hunts across the proxy pool: each attempt uses the next entry", async () => {
@@ -685,8 +700,30 @@ describe("relay", () => {
     );
     expect(rec.status).toBe(200);
     expect(rec.body).toBe("fallback-ok");
-    expect(seen[1].url).toBe("https://fb.h/v1/chat/completions");
-    expect(JSON.parse(seen[1].body ?? "{}").model).toBe("fb/model:free");
+    const fbCall = seen.find((s) => s.url.startsWith("https://fb.h/"));
+    expect(fbCall?.url).toBe("https://fb.h/v1/chat/completions");
+    expect(JSON.parse(fbCall?.body ?? "{}").model).toBe("fb/model:free");
+  });
+
+  it("logs a placeholder when the fallback URL cannot be parsed", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const cfg = { ...policy, fallbackUrl: "::not-a-url", fallbackModel: "auto" };
+    const fetchFn: FetchFn = async () => new Response("{}", { status: 429 });
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"old"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      cfg,
+      fetchFn
+    );
+    expect(rec.status).toBe(429);
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("<invalid-url>"));
+    err.mockRestore();
   });
 
   it("moves to the next proxy after the fallback is also limited", async () => {
@@ -934,12 +971,17 @@ describe("relay", () => {
     expect(fallbackCalls).toBe(0);
   });
 
-  it("surfaces the original 429 when the fallback answers non-2xx", async () => {
+  it("retries a 5xx fallback once, then surfaces the original 429 and logs why", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
     const fb = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" };
-    const fetchFn: FetchFn = async (url) =>
-      url.startsWith("https://fb.h/")
-        ? new Response("nope", { status: 503 })
-        : new Response("{}", { status: 429 });
+    let fbCalls = 0;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) {
+        fbCalls++;
+        return new Response("nope", { status: 503 });
+      }
+      return new Response("{}", { status: 429 });
+    };
     const { res, rec } = mockRes();
     await relay(
       mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
@@ -948,6 +990,33 @@ describe("relay", () => {
       fetchFn
     );
     expect(rec.status).toBe(429);
+    expect(fbCalls).toBe(2); // transient 5xx is retried once
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("HTTP 503"));
+    err.mockRestore();
+  });
+
+  it("surfaces and logs a 4xx fallback answer without retrying it", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fb = { ...policy, fallbackUrl: "https://fb.h/v1", fallbackModel: "m" };
+    let fbCalls = 0;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) {
+        fbCalls++;
+        return new Response("nope", { status: 401 });
+      }
+      return new Response("{}", { status: 429 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}', "POST", "/chat/completions"),
+      res,
+      fb,
+      fetchFn
+    );
+    expect(rec.status).toBe(429);
+    expect(fbCalls).toBe(1); // a config/auth answer is final
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("answered 401"));
+    err.mockRestore();
   });
 
   it("surfaces the original 429 when the fallback request throws", async () => {
@@ -976,7 +1045,7 @@ describe("relay", () => {
     const { res, rec } = mockRes();
     await relay(mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"a":1}'), res, fb, fetchFn);
     expect(rec.status).toBe(429);
-    expect(calls).toBe(1);
+    expect(calls).toBe(policy.maxRetries + 1); // hunt first, fallback is not eligible for this URL
   });
 
   it("returns silently when the client disconnects during the fallback", async () => {

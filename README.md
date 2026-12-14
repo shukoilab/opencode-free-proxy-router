@@ -133,6 +133,10 @@ direct 429 → lock → proxy[proxyIndex] → next pool entry → fallback
                                                     └─ fallback 429 → block fallback → next proxy entry
 ```
 
+A single rotating `httpProxy` URL is hunted like a pool: every attempt opens a fresh connection, so the
+provider hands out a new exit IP. With a fallback configured the hunt stops after 3 attempts and hands the
+turn to the fallback, so an exhausted proxy pool costs seconds, not minutes.
+
 A fallback `429` always records `fallbackBlockedUntil`: from its `retry-after` when present, otherwise a short **30-second** default. While that cooldown is active the fallback is skipped and the hunt resumes at the next proxy entry; the short default damps a hot loop without blocking `Continue` for minutes. The original `429` is surfaced only when the proxies and the fallback are all exhausted.
 
 ### Clearing the stale free-limit banner

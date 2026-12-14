@@ -351,7 +351,8 @@ describe("resolveFallbackModel", () => {
     expect(fetchFn).toHaveBeenCalledTimes(2); // catalog + index reused from cache
   });
 
-  it("returns null when the ranking catalog is not an object", async () => {
+  // A broken/slow models.dev catalog must only drop the benchmark signal, never disable the fallback.
+  it("still selects a fallback when the benchmark catalog is malformed", async () => {
     const fetchFn = vi.fn(async (url: string) =>
       url.endsWith("/models")
         ? new Response(JSON.stringify({ data: [{ id: "big/strong:free", isFree: true }] }))
@@ -359,7 +360,7 @@ describe("resolveFallbackModel", () => {
     );
     await expect(
       resolveFallbackModel(cfg, "deepseek/deepseek-v4.1-flash-free", fetchFn as never)
-    ).resolves.toBeNull();
+    ).resolves.toBe("big/strong:free");
   });
 
   it("forwards caller cancellation into the ranking fetch", async () => {

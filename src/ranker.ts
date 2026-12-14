@@ -291,7 +291,9 @@ export async function resolveFallbackSelection(
   try {
     const [models, index] = await Promise.all([
       loadCatalog(cfg.fallbackUrl, fetchFn, signal),
-      loadIndex(cfg, fetchFn, signal),
+      // The benchmark catalog only refines the ranking; losing it must not disable the fallback, or a slow
+      // models.dev turns a rate limit into a hard failure. An empty index ranks on the catalog's own fields.
+      loadIndex(cfg, fetchFn, signal).catch(() => ({})),
     ]);
     const ranked = rankFallbackModels(models, index);
     const selected = selectFallbackCandidate(originalModel, ranked, index, wantsReasoning);

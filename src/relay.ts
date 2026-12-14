@@ -68,6 +68,14 @@ const TIMESTAMP_TOKEN = "{timestamp}";
 let lastTimestamp = 0;
 
 /**
+ * Attempts spent hunting exit IPs before a configured fallback takes over.
+ * @rationale A rotating proxy hands out a fresh exit per connection, but a heavily shared pool is often
+ * exhausted; three tries keep the hand-off fast while still keeping the turn on the free models when an exit
+ * has recovered.
+ */
+const HUNT_BEFORE_FALLBACK = 3;
+
+/**
  * @purpose Expand every `{timestamp}` in the proxy URL with a unique Unix timestamp in milliseconds.
  * @rationale A session id in the proxy URL is what pins a rotating provider to one exit IP; replacing it per
  * attempt is what makes a retry leave through a fresh IP. Milliseconds alone can collide between two fast
@@ -89,6 +97,22 @@ export function renderProxyUrl(raw: string): string {
 function fallbackProxy(cfg: ProxyPolicy, pool: string[], store?: LimitStore): string | undefined {
   if (!cfg.alwaysOnProxy || !pool.length) return undefined;
   return renderProxyUrl(pool[(store?.proxyIndex() ?? 0) % pool.length]);
+}
+
+/**
+ * @purpose Render a URL for logs without the userinfo a user may have embedded in it.
+ * @rationale Proxy/fallback URLs can carry `user:pass@`; the diagnostics added for the fallback path must not
+ * put credentials into opencode's log file.
+ * @returns `<origin><path>` when the URL parses, or a placeholder when it does not.
+ * @invariants Never throws.
+ */
+function logUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return "<invalid-url>";
+  }
 }
 
 /**
@@ -254,12 +278,17 @@ export function resolveUpstream(targetRaw: string | undefined, incomingUrl: stri
  * @purpose Fetch an upstream URL through the rotating proxy, retrying transient failures.
  * @rationale Each attempt opens a fresh proxy connection (connection: close, keepalive: false, fresh undici)
  * so a 429 from one exhausted exit IP is retried immediately on a new IP rather than stalling on its
- * (hours-long) Retry-After. With `httpProxies`, each attempt moves to the next pool entry (hunt) and a
- * `{timestamp}` placeholder is re-rendered per attempt. Only transport errors and 5xx back off.
+ * (hours-long) Retry-After. The pool is the `httpProxies` list, or the single `httpProxy` retried as-is: a
+ * rotating provider hands out a new exit IP per connection even for one URL, so a single entry must still be
+ * hunted instead of being tried once. A `{timestamp}` placeholder is re-rendered per attempt. Only transport
+ * errors and 5xx back off.
  * @param init Reconstructed upstream request (headers already stripped of hop-by-hop fields).
+ * @param attemptCap Optional ceiling on total attempts, so a caller with another recovery path (the fallback)
+ * can bound the time spent hunting exits before handing off.
  * @returns The first non-retryable Response, or the last Response once the retry budget is spent.
  * @throws The last transport error when every attempt throws; throws immediately once aborted.
- * @invariants Stops on abort; never retries a non-retryable status; at most maxRetries+1 attempts.
+ * @invariants Stops on abort; never retries a non-retryable status; at most
+ * `min(maxRetries+1, attemptCap ?? Infinity)` attempts.
  */
 export async function proxyFetch(
   url: string,
@@ -267,12 +296,14 @@ export async function proxyFetch(
   cfg: ProxyPolicy,
   signal: AbortSignal,
   fetchFn: FetchFn = fetch,
-  store?: LimitStore
+  store?: LimitStore,
+  attemptCap?: number
 ): Promise<Response> {
   const pool = cfg.httpProxies?.length ? cfg.httpProxies : [cfg.httpProxy];
   const start = store?.proxyIndex() ?? 0;
+  const budget = Math.max(1, Math.min(cfg.maxRetries + 1, attemptCap ?? cfg.maxRetries + 1));
   let lastError: unknown = null;
-  for (let attempt = 0; attempt <= cfg.maxRetries; attempt++) {
+  for (let attempt = 0; attempt < budget; attempt++) {
     if (signal.aborted) throw new Error("Request aborted by the client.");
     const index = (start + attempt) % pool.length;
     try {
@@ -286,10 +317,7 @@ export async function proxyFetch(
       } as RequestInit & { proxy: string });
 
       if (resp.status === 429) store?.advanceProxy(pool.length);
-      if (RETRYABLE_STATUS.has(resp.status) && attempt < cfg.maxRetries) {
-        // With a configured fallback, a single exhausted proxy is a better hand-off than burning retries
-        // on it; a pool larger than one is itself the hunt, so keep trying the next exit.
-        if (resp.status === 429 && cfg.fallbackUrl && pool.length === 1) return resp;
+      if (RETRYABLE_STATUS.has(resp.status) && attempt < budget - 1) {
         await resp.body?.cancel();
         // Rate/transient status => try a fresh exit IP immediately; only 5xx stalls back off.
         const delay = resp.status >= 500 ? backoff(attempt, cfg) : 0;
@@ -303,7 +331,7 @@ export async function proxyFetch(
       lastError = err;
       store?.advanceProxy(pool.length);
       if (signal.aborted) throw err;
-      if (attempt < cfg.maxRetries) {
+      if (attempt < budget - 1) {
         await sleep(backoff(attempt, cfg), signal);
       }
     }
@@ -372,7 +400,21 @@ export async function relay(
       body: body.length ? body : undefined,
     });
     const pool = cfg.httpProxies?.length ? cfg.httpProxies : [cfg.httpProxy];
-    let served = await proxyFetch(upstreamUrl, proxyInit(), cfg, abort.signal, fetchFn, store);
+    // With a fallback configured, the hunt is capped: a fresh exit is worth a few attempts, but the fallback
+    // is the guaranteed recovery path, so a long hunt only adds latency before the hand-off.
+    const huntBudget =
+      cfg.fallbackUrl && cfg.fallbackModel
+        ? Math.min(HUNT_BEFORE_FALLBACK, cfg.maxRetries + 1)
+        : undefined;
+    let served = await proxyFetch(
+      upstreamUrl,
+      proxyInit(),
+      cfg,
+      abort.signal,
+      fetchFn,
+      store,
+      huntBudget
+    );
 
     // A 429 here means even a proxy exit IP is blocked: keep/extend the lock with the real reset time.
     if (onLimit && isLimitResponse(served.status)) {
@@ -402,46 +444,76 @@ export async function relay(
         const fbProxy = fallbackProxy(cfg, pool, store);
         const canReach = !cfg.alwaysOnProxy || !!fbProxy;
         if (canReach) {
-          try {
-            const res2 = await fetchFn(fallback.url, {
-              method: "POST",
-              headers: fbProxy ? { ...fallback.headers, connection: "close" } : fallback.headers,
-              body: fallback.body,
-              signal: abort.signal,
-              ...(fbProxy ? { proxy: fbProxy, keepalive: false } : {}),
-            } as RequestInit & { proxy?: string });
-            if (res2.ok) {
-              await served.body?.cancel();
-              served = res2;
-              console.error(
-                `[free-proxy-router] free tier limited; served the turn via fallback ${cfg.fallbackUrl}` +
-                  ` (${String(selection?.model)})`
-              );
-            } else {
-              await res2.body?.cancel();
-              if (isLimitResponse(res2.status)) {
-                store?.blockFallback(parseRetryAfter(res2.headers.get("retry-after"), Date.now()));
-                // Fallback is also limited: retry the proxy path from the next pool entry, once.
-                if (pool.length > 1) {
-                  served = await proxyFetch(
-                    upstreamUrl,
-                    proxyInit(),
-                    cfg,
-                    abort.signal,
-                    fetchFn,
-                    store
-                  );
-                  if (onLimit && isLimitResponse(served.status)) {
-                    onLimit(parseRetryAfter(served.headers.get("retry-after"), Date.now()));
-                  }
-                }
+          // The fallback is the last recovery path, so a transport error or a 5xx is retried once; a 4xx or
+          // a 429 answer is final (bad config or quota) and is surfaced instead.
+          const callFallback = async (): Promise<{ res?: Response; error?: unknown }> => {
+            let error: unknown = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                const res = await fetchFn(fallback.url, {
+                  method: "POST",
+                  headers: fbProxy
+                    ? { ...fallback.headers, connection: "close" }
+                    : fallback.headers,
+                  body: fallback.body,
+                  signal: abort.signal,
+                  ...(fbProxy ? { proxy: fbProxy, keepalive: false } : {}),
+                } as RequestInit & { proxy?: string });
+                if (res.status < 500) return { res };
+                await res.body?.cancel();
+                error = new Error(`HTTP ${res.status}`);
+              } catch (err) {
+                if (abort.signal.aborted) throw err;
+                error = err;
               }
             }
-          } catch (err) {
-            if (abort.signal.aborted) throw err;
-            // Fallback is best-effort; surface the original limit if it fails.
+            return { error };
+          };
+
+          const { res: res2, error: fallbackError } = await callFallback();
+          if (res2?.ok) {
+            await served.body?.cancel();
+            served = res2;
+            console.error(
+              `[free-proxy-router] free tier limited; served the turn via fallback ${logUrl(cfg.fallbackUrl as string)}` +
+                ` (${String(selection?.model)})`
+            );
+          } else if (res2) {
+            await res2.body?.cancel();
+            if (isLimitResponse(res2.status)) {
+              store?.blockFallback(parseRetryAfter(res2.headers.get("retry-after"), Date.now()));
+              await served.body?.cancel();
+              // Fallback is also limited: give the proxy path one more bounded hunt.
+              served = await proxyFetch(
+                upstreamUrl,
+                proxyInit(),
+                cfg,
+                abort.signal,
+                fetchFn,
+                store,
+                HUNT_BEFORE_FALLBACK
+              );
+              if (onLimit && isLimitResponse(served.status)) {
+                onLimit(parseRetryAfter(served.headers.get("retry-after"), Date.now()));
+              }
+            } else {
+              console.error(
+                `[free-proxy-router] fallback ${logUrl(cfg.fallbackUrl as string)} answered ${res2.status}; ` +
+                  "surfacing the free-tier limit. Check fallbackUrl/fallbackModel/fallbackApiKey."
+              );
+            }
+          } else {
+            console.error(
+              `[free-proxy-router] fallback ${logUrl(cfg.fallbackUrl as string)} failed: ${String(fallbackError)}; ` +
+                "surfacing the free-tier limit."
+            );
           }
         }
+      } else if (chat && cfg.fallbackUrl) {
+        console.error(
+          `[free-proxy-router] fallback ${logUrl(cfg.fallbackUrl as string)} has no usable model ` +
+            `(fallbackModel=${cfg.fallbackModel}); check fallbackUrl/fallbackModel.`
+        );
       }
     }
 
