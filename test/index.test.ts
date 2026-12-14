@@ -2,14 +2,23 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// The default clean-limit runner imports the real script, which opens databases; stub it for the wiring test.
+vi.mock("../scripts/clean-limit.js", () => ({
+  runCleanLimit: () => ({ outcomes: [], fallback: null }),
+}));
+
+import type { Config } from "../src/config.js";
 import plugin, {
   activate,
   type ModelRequest,
   makeHook,
   makeLimitObserver,
   makeRetryHook,
+  type PluginCommand,
   type PluginCtx,
   type RetryContext,
+  registerCommands,
 } from "../src/index.js";
 import { createLimitStore, DEFAULT_TTL_MS, type LimitStore } from "../src/limit.js";
 import { TARGET_HEADER } from "../src/relay.js";
@@ -376,5 +385,210 @@ describe("default setup", () => {
 
   it("has the expected plugin id", () => {
     expect(plugin.id).toBe("free-proxy-router");
+  });
+});
+
+describe("registerCommands", () => {
+  const cfg: Config = {
+    httpProxy: "http://user:pass@proxy.example:8888",
+    httpProxies: ["http://user:pass@proxy.example:8888"],
+    maxRetries: 15,
+    backoffMs: 0,
+    maxBackoffMs: 0,
+    fallbackUrl: "https://api.kilo.ai/api/gateway",
+    fallbackModel: "auto",
+    fallbackApiKey: "sk-secret",
+    rankingUrl: "",
+    alwaysOnProxy: false,
+    proxyError: "",
+  };
+
+  /** Fake ctx that records registered commands and the synthetic messages they post. */
+  function commandCtx() {
+    const added: PluginCommand[] = [];
+    const messages: Array<{ sessionID: string; text: string }> = [];
+    const dispose = vi.fn();
+    const ctx: PluginCtx = {
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        synthetic: async (input) => {
+          messages.push(input);
+          return {};
+        },
+      },
+      command: {
+        transform: async (callback) => {
+          callback({ add: (definition) => added.push(definition) });
+          return { dispose };
+        },
+      },
+    };
+    return { ctx, added, messages, dispose };
+  }
+
+  it("returns null when the server has no command registry", async () => {
+    const ctx: PluginCtx = { session: { hook: async () => ({ dispose: async () => {} }) } };
+    expect(await registerCommands(ctx, cfg, storeAt(0, false), () => null)).toBeNull();
+  });
+
+  it("returns null when the server cannot post synthetic messages", async () => {
+    const ctx: PluginCtx = {
+      session: { hook: async () => ({ dispose: async () => {} }) },
+      command: { transform: async () => ({ dispose: async () => {} }) },
+    };
+    expect(await registerCommands(ctx, cfg, storeAt(0, false), () => null)).toBeNull();
+  });
+
+  it("registers both commands and the status report redacts credentials", async () => {
+    const { ctx, added, messages } = commandCtx();
+    const store = storeAt(1_000, true);
+    await registerCommands(
+      ctx,
+      cfg,
+      store,
+      () => "http://127.0.0.1:9999",
+      () => 1_000
+    );
+    expect(added.map((c) => c.name)).toEqual(["fpr-status", "fpr-reset-lock", "fpr-clean-limit"]);
+
+    await added[0].execute({ sessionID: "ses_x" });
+    const text = messages[0].text;
+    expect(text).toContain("bridge: http://127.0.0.1:9999");
+    expect(text).toContain("proxy: proxy.example:8888 (pool 1) alwaysOn=false");
+    expect(text).toContain("fallback: api.kilo.ai model=auto");
+    expect(text).not.toContain("pass");
+    expect(text).not.toContain("sk-secret");
+  });
+
+  it("reports a missing bridge and empty fallback", async () => {
+    const { ctx, added, messages } = commandCtx();
+    await registerCommands(ctx, { ...cfg, fallbackUrl: "" }, storeAt(0, false), () => null);
+    await added[0].execute({ sessionID: "ses_x" });
+    expect(messages[0].text).toContain("bridge: not running");
+    expect(messages[0].text).toContain("fallback: (none)");
+    expect(messages[0].text).toContain("lock: none");
+  });
+
+  it("marks unparseable URLs and an unset fallback model", async () => {
+    const { ctx, added, messages } = commandCtx();
+    await registerCommands(
+      ctx,
+      { ...cfg, httpProxy: "not a url", fallbackModel: "" },
+      storeAt(0, false),
+      () => null
+    );
+    await added[0].execute({ sessionID: "ses_x" });
+    expect(messages[0].text).toContain("proxy: <invalid>");
+    expect(messages[0].text).toContain("model=(unset)");
+    expect(messages[0].text).toContain("lock file: (memory only)");
+  });
+
+  it("clears an active lock and says when it would have reset", async () => {
+    const { ctx, added, messages } = commandCtx();
+    const store = storeAt(1_000, true); // lock(60_000) => resets at 61_000
+    await registerCommands(
+      ctx,
+      cfg,
+      store,
+      () => null,
+      () => 1_000
+    );
+    await added[1].execute({ sessionID: "ses_x" });
+    expect(store.isLocked(1_000)).toBe(false);
+    expect(messages[0].text).toContain("Lock cleared");
+  });
+
+  it("says there was no lock when nothing was locked", async () => {
+    const { ctx, added, messages } = commandCtx();
+    await registerCommands(ctx, cfg, storeAt(0, false), () => null);
+    await added[1].execute({ sessionID: "ses_x" });
+    expect(messages[0].text).toContain("No active lock");
+  });
+
+  it("uses the built-in clean-limit runner when none is injected", async () => {
+    const { ctx, added, messages } = commandCtx();
+    await activate(ctx, cfg, storeAt(0, false));
+    await added[2].execute({ sessionID: "ses_x" });
+    expect(messages[0].text).toContain("No opencode database found");
+  });
+
+  it("disposes the commands in the fail-closed always-on branch", async () => {
+    const { ctx, dispose } = commandCtx();
+    const cleanup = await activate(
+      ctx,
+      { ...cfg, alwaysOnProxy: true, httpProxies: [] },
+      storeAt(0, false)
+    );
+    await cleanup();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("sidesteps the API and model for /fpr-clean-limit: reports outcomes and clears the cooldown", async () => {
+    const { ctx, added, messages } = commandCtx();
+    const store = storeAt(0, false);
+    store.blockFallback(600_000);
+    const clean = vi.fn(async () => ({
+      outcomes: [
+        { dbPath: "/tmp/a.db", cleared: 3, idleReset: 1, skipped: 2, backup: "/tmp/a.db.bak" },
+        { dbPath: "/tmp/b.db", error: "locked" },
+        { dbPath: "/tmp/c.db", cleared: 0, idleReset: 0 },
+      ],
+      fallback: { path: "/tmp/lock" },
+    }));
+    await registerCommands(
+      ctx,
+      cfg,
+      store,
+      () => null,
+      () => 0,
+      clean
+    );
+    await added[2].execute({ sessionID: "ses_x" });
+    expect(clean).toHaveBeenCalledTimes(1);
+    expect(store.snapshot().fallbackBlockedUntil).toBeNull();
+    expect(messages[0].text).toContain("/tmp/a.db: cleared=3 idle_reset=1 skipped=2");
+    expect(messages[0].text).toContain("/tmp/b.db: ERROR locked");
+    expect(messages[0].text).toContain("/tmp/c.db: cleared=0 idle_reset=0");
+    expect(messages[0].text).toContain("fallback cooldown: cleared");
+  });
+
+  it("reports a clean run with no database and a thrown runner", async () => {
+    const { ctx, added, messages } = commandCtx();
+    await registerCommands(
+      ctx,
+      cfg,
+      storeAt(0, false),
+      () => null,
+      () => 0,
+      async () => ({
+        outcomes: [],
+        fallback: null,
+      })
+    );
+    await added[2].execute({ sessionID: "ses_x" });
+    expect(messages[0].text).toContain("No opencode database found");
+
+    const failing = commandCtx();
+    await registerCommands(
+      failing.ctx,
+      cfg,
+      storeAt(0, false),
+      () => null,
+      () => 0,
+      async () => {
+        throw new Error("sqlite missing");
+      }
+    );
+    await failing.added[2].execute({ sessionID: "ses_y" });
+    expect(failing.messages[0].text).toContain("clean-limit failed: Error: sqlite missing");
+  });
+
+  it("activate registers the commands and disposes them on cleanup", async () => {
+    const { ctx, added, dispose } = commandCtx();
+    const cleanup = await activate(ctx, cfg, storeAt(0, false));
+    expect(added.map((c) => c.name)).toEqual(["fpr-status", "fpr-reset-lock", "fpr-clean-limit"]);
+    await added[0].execute({ sessionID: "ses_y" });
+    await cleanup();
+    expect(dispose).toHaveBeenCalledTimes(1);
   });
 });

@@ -92,6 +92,8 @@ export interface LimitStore {
   fallbackBlockedUntil(): number | null;
   /** Block the fallback provider for `retryAfterMs` when positive; null/0 leaves it retryable next turn. */
   blockFallback(retryAfterMs?: number | null): number | null;
+  /** Drop the fallback cooldown without touching the limit lock or the proxy cursor. */
+  clearFallback(): void;
   /** Snapshot of the persisted lock. */
   snapshot(): LimitLock;
   /** Path of the backing file ("" for a memory-only store). */
@@ -192,6 +194,10 @@ export function createLimitStore(path: string = "", now: () => number = Date.now
       state.fallbackBlockedUntil = now() + Math.max(1, retryAfterMs ?? DEFAULT_FALLBACK_TTL_MS);
       writeLock(path, state);
       return state.fallbackBlockedUntil;
+    },
+    clearFallback: () => {
+      state.fallbackBlockedUntil = null;
+      writeLock(path, state);
     },
     snapshot: () => ({ ...state }),
   };

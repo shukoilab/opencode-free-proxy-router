@@ -153,17 +153,17 @@ The command drops the error payload, flips the stored outcome to succeeded, dele
 
 ### OpenCode slash commands
 
-Install the `fpr-` commands into the global config and every profile (a backup is written per config):
+The plugin registers three commands itself through opencode's command API. Each handler runs inside the
+server and answers with a synthetic message, so none of them costs a model request and all of them still work
+when the free tier (or the fallback) is unavailable:
 
-```bash
-bun run install-commands
-```
+- `/fpr-status` — lock state with remaining time, bridge address, and the config with proxy credentials redacted
+- `/fpr-reset-lock` — drop the lock so `*-free` models go direct again, and reset the proxy cursor/cooldown
+- `/fpr-clean-limit` — clear stale `provider.free-limit` rows, idle outcomes, and the fallback cooldown
 
-- `/fpr-clean-limit` — run `bun run clean-limit`
-- `/fpr-reset-lock` — delete the plugin lock, then run the cleanup
-- `/fpr-status` — show the lock, plugin list, and version (proxy credentials redacted)
-
-They are agent prompts: opencode hands the template to the current agent, which runs the shell command and reports the output. Re-run the installer after moving the repo because the template embeds its path.
+Every path is resolved at runtime (XDG/APPDATA config dir, the running store, the module's own location), so
+nothing in your `opencode.json` records a repository, home, or lock path. Servers without the command API
+(opencode < 2.5) simply get no slash commands; `bun run clean-limit` remains the CLI equivalent.
 
 ### Fallback when the free tier is exhausted
 
@@ -229,7 +229,6 @@ bun run test           # Vitest unit suite (100% coverage gate)
 bun run test:watch     # Vitest in watch mode
 bun run test:e2e       # deterministic integration: fake upstream + fake rotating proxy
 bun run clean-limit    # clear stale provider.free-limit rows + lock cooldown (backup first)
-bun run install-commands  # add /fpr-* slash commands to opencode configs
 bun run ci             # biome ci + typecheck + vitest --coverage + e2e (what CI runs)
 ```
 

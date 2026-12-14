@@ -24,6 +24,20 @@ export interface RetryContext {
   decision?: { retry: boolean; delay?: number };
 }
 
+/** One `/fpr-*` command as opencode's command registry expects it. */
+export interface PluginCommand {
+  name: string;
+  description?: string;
+  execute: (input: { sessionID: string }) => Promise<void>;
+}
+
+/** opencode v2 command registry: `transform` adds commands that run without a model turn. */
+export interface CommandRegistry {
+  transform: (
+    callback: (editor: { add: (definition: PluginCommand) => void }) => void
+  ) => Promise<{ dispose: () => Promise<void> | void }>;
+}
+
 /** opencode v2 plugin context surface used here. */
 export interface PluginCtx {
   session: {
@@ -32,7 +46,11 @@ export interface PluginCtx {
       cb: (ctx: ModelRequest | RetryContext) => void,
       options: { providerID: string }
     ) => Promise<{ dispose: () => Promise<void> | void }>;
+    /** Posts a message that is not sent to any model; absent on older servers. */
+    synthetic?: (input: { sessionID: string; text: string }) => Promise<unknown>;
   };
+  /** Absent on older servers; the `/fpr-*` prompt templates remain the fallback there. */
+  command?: CommandRegistry;
 }
 
 /** Max attempts we will force-retry a limit failure before letting opencode surface the error. */
@@ -129,6 +147,151 @@ export function makeLimitObserver(
 }
 
 /**
+ * @purpose Render a proxy/fallback URL for a status report without its `user:pass@` userinfo.
+ * @invariants Never throws; returns `<invalid>` for an unparseable URL.
+ */
+function hostOnly(raw: string): string {
+  try {
+    return new URL(raw).host;
+  } catch {
+    return "<invalid>";
+  }
+}
+
+/**
+ * @purpose Build the `/fpr-status` report: lock state, bridge, redacted config.
+ * @rationale The command runs inside the server, so it can read the live store instead of re-parsing files; the
+ * report must never print proxy credentials into the session transcript.
+ * @param nowMs Reference instant for the remaining-lock calculation.
+ * @returns Plain text suitable for a synthetic (model-free) session message.
+ * @invariants Pure; never throws.
+ */
+export function statusReport(
+  cfg: Config,
+  store: LimitStore,
+  bridgeBaseURL: string | null,
+  nowMs: number
+): string {
+  const snap = store.snapshot();
+  const locked = store.isLocked(nowMs);
+  const remaining = Math.ceil(store.remainingMs(nowMs) / 60_000);
+  const fallback = cfg.fallbackUrl
+    ? `${hostOnly(cfg.fallbackUrl)} model=${cfg.fallbackModel || "(unset)"}`
+    : "(none)";
+  return [
+    "free-proxy-router",
+    `lock: ${snap.resetAt === null ? "none" : new Date(snap.resetAt).toISOString()}${locked ? ` (${remaining}m left)` : ""}`,
+    `bridge: ${bridgeBaseURL ?? "not running"}`,
+    `proxy: ${hostOnly(cfg.httpProxy)} (pool ${cfg.httpProxies.length}) alwaysOn=${cfg.alwaysOnProxy}`,
+    `retries: maxRetries=${cfg.maxRetries}`,
+    `fallback: ${fallback}`,
+    `lock file: ${store.path || "(memory only)"}`,
+  ].join("\n");
+}
+
+/** One database outcome as `scripts/clean-limit.ts` reports it. */
+export interface CleanLimitOutcome {
+  dbPath: string;
+  cleared?: number;
+  idleReset?: number;
+  skipped?: number;
+  backup?: string;
+  error?: string;
+}
+
+/** Result of a cleanup run. */
+export interface CleanLimitResult {
+  outcomes: CleanLimitOutcome[];
+  fallback: { path: string } | null;
+}
+
+/** Runs the cleanup; injectable so the command can be tested without a database. */
+export type CleanLimitRunner = () => Promise<CleanLimitResult>;
+
+/**
+ * @purpose Default cleanup runner: load the script next to this module and run it in-process.
+ * @rationale A relative import means no absolute repo path is stored anywhere; `bun:sqlite` only loads when the
+ * command actually runs, so a server without Bun reports an error instead of failing plugin startup.
+ * @invariants Never throws on import of a non-Bun runtime; the caller catches and reports.
+ */
+async function runCleanLimitDefault(): Promise<CleanLimitResult> {
+  const { runCleanLimit } = await import("../scripts/clean-limit.js");
+  return runCleanLimit([]);
+}
+
+/**
+ * @purpose Publish `/fpr-status`, `/fpr-reset-lock`, and `/fpr-clean-limit` as real opencode commands.
+ * @rationale Prompt-template commands cost a model turn, which is exactly what is failing when a user reaches
+ * for these; a registered command runs in the server and answers with a synthetic message (no model call). The
+ * handlers resolve every path at runtime, so no config entry has to hold a repo or lock path.
+ * @param getBridgeBaseURL Live bridge address, read per invocation.
+ * @returns The registration (dispose on plugin unload), or null on servers without the command API or synthetic
+ * messages.
+ * @invariants Never throws into `activate`; commands are additive and override same-named prompt templates.
+ */
+export async function registerCommands(
+  ctx: PluginCtx,
+  cfg: Config,
+  store: LimitStore,
+  getBridgeBaseURL: () => string | null,
+  now: () => number = Date.now,
+  clean: CleanLimitRunner = runCleanLimitDefault
+): Promise<{ dispose: () => Promise<void> | void } | null> {
+  const synthetic = ctx.session.synthetic;
+  if (!ctx.command || !synthetic) return null;
+
+  return ctx.command.transform((editor) => {
+    editor.add({
+      name: "fpr-status",
+      description: "Show the free-proxy-router lock, bridge, and config (credentials redacted)",
+      execute: async ({ sessionID }) => {
+        await synthetic({ sessionID, text: statusReport(cfg, store, getBridgeBaseURL(), now()) });
+      },
+    });
+    editor.add({
+      name: "fpr-reset-lock",
+      description: "Drop the free-proxy-router lock so *-free models go direct again",
+      execute: async ({ sessionID }) => {
+        const wasLocked = store.isLocked(now());
+        const resetAt = store.snapshot().resetAt;
+        store.clear();
+        await synthetic({
+          sessionID,
+          text:
+            wasLocked && resetAt !== null
+              ? `Lock cleared (was locked until ${new Date(resetAt).toISOString()}). *-free models go direct again.`
+              : "No active lock. State reset: proxy cursor 0, no fallback cooldown.",
+        });
+      },
+    });
+    editor.add({
+      name: "fpr-clean-limit",
+      description: "Clear stale provider.free-limit rows and the plugin fallback cooldown",
+      execute: async ({ sessionID }) => {
+        let text: string;
+        try {
+          const { outcomes } = await clean();
+          store.clearFallback();
+          text = outcomes.length
+            ? `${outcomes
+                .map((outcome) =>
+                  outcome.error
+                    ? `${outcome.dbPath}: ERROR ${outcome.error}`
+                    : `${outcome.dbPath}: cleared=${outcome.cleared} idle_reset=${outcome.idleReset}` +
+                      (outcome.skipped ? ` skipped=${outcome.skipped}` : "")
+                )
+                .join("\n")}\nfallback cooldown: cleared`
+            : "No opencode database found; fallback cooldown cleared.";
+        } catch (err) {
+          text = `clean-limit failed: ${String(err)}`;
+        }
+        await synthetic({ sessionID, text });
+      },
+    });
+  });
+}
+
+/**
  * @purpose Start the bridge and register both hooks (route-while-limited + detect-limit) against opencode.
  * @rationale Separated from `setup` so the wiring is unit-testable with a fake context.
  * @param store Lock store (injectable for tests; defaults to the on-disk global lock).
@@ -141,6 +304,9 @@ export async function activate(
   store: LimitStore = defaultStore(),
   now: () => number = Date.now
 ): Promise<() => Promise<void>> {
+  let bridgeURL: string | null = null;
+  const commands = await registerCommands(ctx, cfg, store, () => bridgeURL, now);
+
   if (cfg.alwaysOnProxy && cfg.httpProxies.length === 0) {
     // Fail closed: route free models to a loopback bridge that refuses to relay, never to the direct upstream.
     console.error(
@@ -157,12 +323,14 @@ export async function activate(
         })
       );
     });
+    bridgeURL = baseURL;
     const route = await ctx.session.hook(
       "model.request",
       makeHook(() => baseURL, store, now, true) as (c: unknown) => void,
       { providerID: "opencode" }
     );
     return async () => {
+      await commands?.dispose();
       await route.dispose();
       close();
     };
@@ -178,6 +346,7 @@ export async function activate(
     makeLimitObserver(store, now, cfg.alwaysOnProxy),
     store
   );
+  bridgeURL = baseURL;
 
   const route = await ctx.session.hook(
     "model.request",
@@ -195,6 +364,7 @@ export async function activate(
   );
 
   return async () => {
+    await commands?.dispose();
     await route.dispose();
     await retry.dispose();
     close();

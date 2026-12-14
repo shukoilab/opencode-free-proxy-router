@@ -20,6 +20,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { defaultConfigEnv, resolveConfigDir } from "../src/config.js";
 
 const MARKER = "provider.free-limit";
 
@@ -58,12 +59,12 @@ function discoverDatabases(args: string[]): string[] {
     for (const arg of args) {
       if (!existsSync(arg)) continue;
       const stat = statSync(arg);
-      if (stat.isFile) out.push(arg);
+      if (stat.isFile()) out.push(arg);
       else if (stat.isDirectory()) {
         for (const entry of readdirSync(arg)) {
           for (const candidate of [join(arg, entry), join(arg, entry, "opencode", "opencode.db")]) {
             if (candidate.endsWith(".db") || candidate.endsWith("opencode.db")) {
-              if (existsSync(candidate) && statSync(candidate).isFile) out.push(candidate);
+              if (existsSync(candidate) && statSync(candidate).isFile()) out.push(candidate);
             }
           }
         }
@@ -125,7 +126,7 @@ function cleanDatabase(dbPath: string, dryRun: boolean): Result {
       // A failed compaction is an artifact, not a message: opencode's decoder rejects it once the error is
       // stripped (status:failed with no error). Deleting the artifact is the only shape-safe repair.
       if (String(row.type) === "compaction") {
-        db.query(`delete from ${messageTable} where id = ?`).run(row.id);
+        db.query(`delete from ${messageTable} where id = ?`).run(String(row.id));
         cleared += 1;
         continue;
       }
@@ -142,7 +143,7 @@ function cleanDatabase(dbPath: string, dryRun: boolean): Result {
       if (payload.content === undefined && String(row.type) === "assistant") payload.content = [];
       db.query(`update ${messageTable} set data = ? where id = ?`).run(
         JSON.stringify(payload),
-        row.id
+        String(row.id)
       );
       cleared += 1;
     }
@@ -194,9 +195,9 @@ function cleanDatabase(dbPath: string, dryRun: boolean): Result {
  * @invariants Reads the lock defensively; a missing/corrupt lock is ignored.
  */
 function resetLockFallback(dryRun: boolean): { path: string; backup: string } | null {
-  const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   const path =
-    process.env.OPENCODE_FREE_LOCK || join(configDir, "opencode", "free-proxy-router.lock");
+    process.env.OPENCODE_FREE_LOCK ||
+    join(resolveConfigDir(defaultConfigEnv()), "free-proxy-router.lock");
   if (!existsSync(path)) return null;
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as {
@@ -214,31 +215,54 @@ function resetLockFallback(dryRun: boolean): { path: string; backup: string } | 
   }
 }
 
-const argv = process.argv.slice(2);
-const dryRun = argv.includes("--dry-run");
-const paths = discoverDatabases(argv.filter((arg) => !arg.startsWith("--")));
-if (!paths.length) {
-  console.error("[clean-limit] no opencode database found");
-  process.exit(1);
-}
-for (const path of paths) {
-  try {
-    const result = cleanDatabase(path, dryRun);
-    console.log(
-      `[clean-limit] ${result.dbPath}: cleared=${result.cleared} idle_reset=${result.idleReset}` +
-        (result.skipped ? ` skipped=${result.skipped}` : "") +
-        (dryRun ? " (dry-run)" : ` backup=${result.backup}`)
-    );
-  } catch (err) {
-    console.error(`[clean-limit] ${path}: ${String(err)}`);
-    process.exitCode = 1;
+/** One cleaned database, or the error that stopped it. */
+export type CleanOutcome = Result | { dbPath: string; error: string };
+
+/**
+ * @purpose Run the cleanup for `argv`-style arguments and return one outcome per database.
+ * @rationale The plugin calls this in-process from `/fpr-clean-limit` (no shell, no model turn, no repo path in
+ * the user's config), while the CLI keeps the same behavior through the `import.meta.main` guard below.
+ * @param argv `--dry-run` plus optional database paths/directories; empty discovers every opencode profile.
+ * @param log Sink for the human-readable lines (injectable so the plugin can collect them).
+ * @returns Every database outcome, plus a fallback-cooldown line when the lock was repaired.
+ * @invariants Never calls `process.exit`; a failing database yields an error entry instead of throwing.
+ */
+export function runCleanLimit(
+  argv: string[] = process.argv.slice(2),
+  log: (line: string) => void = console.log
+): { outcomes: CleanOutcome[]; fallback: { path: string; backup: string } | null } {
+  const dryRun = argv.includes("--dry-run");
+  const paths = discoverDatabases(argv.filter((arg) => !arg.startsWith("--")));
+  const outcomes: CleanOutcome[] = [];
+  for (const path of paths) {
+    try {
+      const result = cleanDatabase(path, dryRun);
+      outcomes.push(result);
+      log(
+        `[clean-limit] ${result.dbPath}: cleared=${result.cleared} idle_reset=${result.idleReset}` +
+          (result.skipped ? ` skipped=${result.skipped}` : "") +
+          (dryRun ? " (dry-run)" : ` backup=${result.backup}`)
+      );
+    } catch (err) {
+      outcomes.push({ dbPath: path, error: String(err) });
+      log(`[clean-limit] ${path}: ${String(err)}`);
+    }
   }
+  const fallback = resetLockFallback(dryRun);
+  if (fallback) {
+    log(
+      `[clean-limit] fallback cooldown cleared: ${fallback.path}` +
+        (dryRun ? " (dry-run)" : ` backup=${fallback.backup}`)
+    );
+  }
+  return { outcomes, fallback };
 }
 
-const lock = resetLockFallback(dryRun);
-if (lock) {
-  console.log(
-    `[clean-limit] fallback cooldown cleared: ${lock.path}` +
-      (dryRun ? " (dry-run)" : ` backup=${lock.backup}`)
-  );
+if (import.meta.main) {
+  const { outcomes } = runCleanLimit();
+  if (!outcomes.length) {
+    console.error("[clean-limit] no opencode database found");
+    process.exit(1);
+  }
+  if (outcomes.some((outcome) => "error" in outcome)) process.exitCode = 1;
 }
