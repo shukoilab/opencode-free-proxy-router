@@ -1,3 +1,10 @@
+## [1.10.1](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.10.0...v1.10.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **relay:** fall back when proxy retry budget is exhausted ([b9d5ecd](https://github.com/shukoilab/opencode-free-proxy-router/commit/b9d5ecde43813986883b25b15dc2c2bd4fd6cb8f))
+
 # [1.10.0](https://github.com/shukoilab/opencode-free-proxy-router/compare/v1.9.0...v1.10.0) (2026-12-14)
 
 
