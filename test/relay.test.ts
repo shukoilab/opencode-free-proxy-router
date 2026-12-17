@@ -1219,4 +1219,178 @@ describe("relay", () => {
     expect(rec.headersSent).toBe(false); // aborted before writeHead
     expect(rec.body).toBe("");
   });
+
+  it("switches to fallbackUrl when proxyFetch exhausts maxRetries with transport errors", async () => {
+    const fb = { ...policy, maxRetries: 1, fallbackUrl: "https://fb.h/v1", fallbackModel: "fb/m" };
+    let proxyCalls = 0;
+    const limits: Array<number | null> = [];
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) return new Response("fallback-ok", { status: 200 });
+      proxyCalls++;
+      throw new Error("ECONNREFUSED");
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"m-free"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      fb,
+      fetchFn,
+      (ms) => limits.push(ms)
+    );
+    expect(proxyCalls).toBe(2);
+    expect(rec.status).toBe(200);
+    expect(rec.body).toBe("fallback-ok");
+    expect(limits).toEqual([]);
+  });
+
+  it("switches to fallbackUrl when proxyFetch exhausts maxRetries with a retryable 5xx status", async () => {
+    const fb = { ...policy, maxRetries: 1, fallbackUrl: "https://fb.h/v1", fallbackModel: "fb/m" };
+    let proxyCalls = 0;
+    const limits: Array<number | null> = [];
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) return new Response("fallback-ok", { status: 200 });
+      proxyCalls++;
+      return new Response("bad gateway", { status: 503 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"m-free"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      fb,
+      fetchFn,
+      (ms) => limits.push(ms)
+    );
+    expect(proxyCalls).toBe(2);
+    expect(rec.status).toBe(200);
+    expect(rec.body).toBe("fallback-ok");
+    expect(limits).toEqual([]);
+  });
+
+  it("returns 502 proxy_relay_exhausted when proxyFetch throws on a non-chat URL even with fallbackUrl", async () => {
+    const fb = { ...policy, maxRetries: 1, fallbackUrl: "https://fb.h/v1", fallbackModel: "fb/m" };
+    let fbCalls = 0;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) {
+        fbCalls++;
+        return new Response("ok", { status: 200 });
+      }
+      throw new Error("ECONNREFUSED");
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq({ [TARGET_HEADER]: "https://api.h/v1" }, '{"model":"m-free"}', "POST", "/models"),
+      res,
+      fb,
+      fetchFn
+    );
+    expect(fbCalls).toBe(0);
+    expect(rec.status).toBe(502);
+    expect(rec.body).toContain("proxy_relay_exhausted");
+  });
+
+  it("does not switch to fallbackUrl on a non-retryable 4xx status", async () => {
+    const fb = { ...policy, maxRetries: 1, fallbackUrl: "https://fb.h/v1", fallbackModel: "fb/m" };
+    let fbCalls = 0;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) {
+        fbCalls++;
+        return new Response("ok", { status: 200 });
+      }
+      return new Response("bad request", { status: 400 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"m-free"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      fb,
+      fetchFn
+    );
+    expect(fbCalls).toBe(0);
+    expect(rec.status).toBe(400);
+    expect(rec.body).toBe("bad request");
+  });
+
+  it("records fallback cooldown and retries proxyFetch when proxyFetch throws then fallback returns 429", async () => {
+    const fb = {
+      ...policy,
+      maxRetries: 0,
+      httpProxies: ["http://p1:1", "http://p2:2"],
+      fallbackUrl: "https://fb.h/v1",
+      fallbackModel: "fb/m",
+    };
+    const store = createLimitStore("", () => 0);
+    store.lock(60_000, 0);
+    let proxyAttempt = 0;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) {
+        return new Response("{}", { status: 429, headers: { "retry-after": "60" } });
+      }
+      proxyAttempt++;
+      if (proxyAttempt === 1) throw new Error("p1-down");
+      return new Response("p2-recovered", { status: 200 });
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"m-free"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      fb,
+      fetchFn,
+      undefined,
+      store
+    );
+    expect(store.isFallbackBlocked()).toBe(true);
+    expect(store.fallbackBlockedUntil()).toBe(60_000);
+    expect(rec.status).toBe(200);
+    expect(rec.body).toBe("p2-recovered");
+  });
+
+  it("returns 502 proxy_relay_exhausted when proxyFetch throws and fallback also fails", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fb = { ...policy, maxRetries: 0, fallbackUrl: "https://fb.h/v1", fallbackModel: "fb/m" };
+    let fbCalls = 0;
+    const fetchFn: FetchFn = async (url) => {
+      if (url.startsWith("https://fb.h/")) {
+        fbCalls++;
+        return new Response("nope", { status: 503 });
+      }
+      throw new Error("proxy-down");
+    };
+    const { res, rec } = mockRes();
+    await relay(
+      mockReq(
+        { [TARGET_HEADER]: "https://api.h/v1" },
+        '{"model":"m-free"}',
+        "POST",
+        "/chat/completions"
+      ),
+      res,
+      fb,
+      fetchFn
+    );
+    expect(fbCalls).toBe(2);
+    expect(rec.status).toBe(502);
+    expect(rec.body).toContain("proxy_relay_exhausted");
+    expect(rec.body).toContain("proxy-down");
+    err.mockRestore();
+  });
 });

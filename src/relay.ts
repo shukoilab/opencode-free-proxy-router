@@ -406,26 +406,34 @@ export async function relay(
       cfg.fallbackUrl && cfg.fallbackModel
         ? Math.min(HUNT_BEFORE_FALLBACK, cfg.maxRetries + 1)
         : undefined;
-    let served = await proxyFetch(
-      upstreamUrl,
-      proxyInit(),
-      cfg,
-      abort.signal,
-      fetchFn,
-      store,
-      huntBudget
-    );
+    let served: Response | null = null;
+    let proxyError: unknown = null;
+    try {
+      served = await proxyFetch(
+        upstreamUrl,
+        proxyInit(),
+        cfg,
+        abort.signal,
+        fetchFn,
+        store,
+        huntBudget
+      );
+    } catch (err) {
+      if (abort.signal.aborted) throw err;
+      proxyError = err;
+    }
 
     // A 429 here means even a proxy exit IP is blocked: keep/extend the lock with the real reset time.
-    if (onLimit && isLimitResponse(served.status)) {
+    if (served && onLimit && isLimitResponse(served.status)) {
       onLimit(parseRetryAfter(served.headers.get("retry-after"), Date.now()));
     }
 
-    // The anonymous free tier can be globally exhausted; when a fallback provider is configured, re-issue the
-    // same chat request there instead of surfacing a limit the user cannot act on. A fallback that is itself
-    // limited is blocked for its reset and the hunt moves on to the next proxy entry (that is the "same"
-    // direct -> lock -> proxy -> fallback -> next proxy state machine).
-    if (isLimitResponse(served.status) && !store?.isFallbackBlocked()) {
+    // The anonymous free tier can be globally exhausted or the proxy path can exhaust its retry budget
+    // (transport error or retryable 5xx/408/425); when a fallback provider is configured, re-issue the same
+    // chat request there instead of surfacing a failure the user cannot act on. A fallback that is itself
+    // limited is blocked for its reset and the hunt moves on to the next proxy entry.
+    const shouldFallback = !served || RETRYABLE_STATUS.has(served.status);
+    if (shouldFallback && !store?.isFallbackBlocked()) {
       const chat = readChatRequest(upstreamUrl, req.headers, body);
       const auto = cfg.fallbackModel?.trim().toLowerCase() === "auto";
       const wantsReasoning = chat ? hasReasoningFields(chat.payload) : false;
@@ -472,17 +480,22 @@ export async function relay(
 
           const { res: res2, error: fallbackError } = await callFallback();
           if (res2?.ok) {
-            await served.body?.cancel();
+            const reason =
+              served && isLimitResponse(served.status)
+                ? "free tier limited"
+                : "proxy retries exhausted";
+            await served?.body?.cancel();
             served = res2;
+            proxyError = null;
             console.error(
-              `[free-proxy-router] free tier limited; served the turn via fallback ${logUrl(cfg.fallbackUrl as string)}` +
+              `[free-proxy-router] ${reason}; served the turn via fallback ${logUrl(cfg.fallbackUrl as string)}` +
                 ` (${String(selection?.model)})`
             );
           } else if (res2) {
             await res2.body?.cancel();
             if (isLimitResponse(res2.status)) {
               store?.blockFallback(parseRetryAfter(res2.headers.get("retry-after"), Date.now()));
-              await served.body?.cancel();
+              await served?.body?.cancel();
               // Fallback is also limited: give the proxy path one more bounded hunt.
               served = await proxyFetch(
                 upstreamUrl,
@@ -493,19 +506,20 @@ export async function relay(
                 store,
                 HUNT_BEFORE_FALLBACK
               );
+              proxyError = null;
               if (onLimit && isLimitResponse(served.status)) {
                 onLimit(parseRetryAfter(served.headers.get("retry-after"), Date.now()));
               }
             } else {
               console.error(
                 `[free-proxy-router] fallback ${logUrl(cfg.fallbackUrl as string)} answered ${res2.status}; ` +
-                  "surfacing the free-tier limit. Check fallbackUrl/fallbackModel/fallbackApiKey."
+                  "surfacing the proxy failure. Check fallbackUrl/fallbackModel/fallbackApiKey."
               );
             }
           } else {
             console.error(
               `[free-proxy-router] fallback ${logUrl(cfg.fallbackUrl as string)} failed: ${String(fallbackError)}; ` +
-                "surfacing the free-tier limit."
+                "surfacing the proxy failure."
             );
           }
         }
@@ -515,6 +529,10 @@ export async function relay(
             `(fallbackModel=${cfg.fallbackModel}); check fallbackUrl/fallbackModel.`
         );
       }
+    }
+
+    if (!served) {
+      throw proxyError;
     }
 
     res.writeHead(served.status, relayableResponseHeaders(served.headers));
